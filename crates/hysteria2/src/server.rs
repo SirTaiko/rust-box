@@ -1,0 +1,297 @@
+use bytes::Bytes;
+use quinn::{Connection, Endpoint, RecvStream, SendStream, crypto::rustls::QuicServerConfig};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::{io, net::SocketAddr, sync::Arc};
+use subtle::ConstantTimeEq;
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::{JoinHandle, JoinSet},
+};
+
+use crate::{Stream, UdpSession, deadline, invalid, transport, udp::Router, valid_password, wire};
+
+#[derive(Clone)]
+pub struct ServerConfig {
+    transmit_bytes_per_second: u64,
+    receive_bytes_per_second: u64,
+    ignore_client_bandwidth: bool,
+    crypto: quinn::ServerConfig,
+    passwords: Arc<Vec<String>>,
+}
+
+impl ServerConfig {
+    pub fn new(cert_pem: &str, key_pem: &str, passwords: Vec<String>) -> io::Result<Self> {
+        if passwords.is_empty()
+            || passwords.len() > 256
+            || passwords.iter().any(|p| !valid_password(p))
+        {
+            return Err(invalid("invalid Hysteria2 users"));
+        }
+        let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid("invalid TLS certificate PEM"))?;
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+            .map_err(|_| invalid("invalid TLS key PEM"))?;
+        let mut tls = rustls::ServerConfig::builder_with_provider(crate::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(|_| invalid("invalid TLS certificate/key pair"))?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(tls).map_err(io::Error::other)?,
+        ));
+        Ok(Self {
+            transmit_bytes_per_second: 0,
+            receive_bytes_per_second: 0,
+            ignore_client_bandwidth: false,
+            crypto,
+            passwords: Arc::new(passwords),
+        })
+    }
+
+    /// Configure sing-box maximum server transmit/receive rates and the client-bandwidth policy.
+    pub fn with_bandwidth(
+        mut self,
+        up_mbps: u64,
+        down_mbps: u64,
+        ignore_client_bandwidth: bool,
+    ) -> io::Result<Self> {
+        self.transmit_bytes_per_second = crate::congestion::bytes_per_second(up_mbps)?;
+        self.receive_bytes_per_second = crate::congestion::bytes_per_second(down_mbps)?;
+        self.ignore_client_bandwidth = ignore_client_bandwidth;
+        Ok(self)
+    }
+}
+
+/// Authenticated requests from all accepted QUIC connections.
+pub enum Request {
+    Tcp(TcpRequest),
+    Udp(UdpSession),
+}
+
+pub struct TcpRequest {
+    destination: String,
+    stream: Stream,
+}
+
+impl TcpRequest {
+    pub fn destination(&self) -> &str {
+        &self.destination
+    }
+
+    /// Acknowledge only after the caller has successfully opened its chosen outbound.
+    pub async fn accept(mut self) -> io::Result<Stream> {
+        self.stream
+            .send
+            .write_all(&[0, 0, 0])
+            .await
+            .map_err(io::Error::other)?;
+        Ok(self.stream)
+    }
+
+    pub async fn reject(mut self) -> io::Result<()> {
+        self.stream
+            .send
+            .write_all(&[1, 0, 0])
+            .await
+            .map_err(io::Error::other)?;
+        self.stream.send.finish().map_err(io::Error::other)
+    }
+}
+
+pub struct Server {
+    endpoint: Endpoint,
+    requests: Mutex<mpsc::Receiver<Request>>,
+    driver: JoinHandle<()>,
+}
+
+impl Server {
+    pub fn bind(addr: SocketAddr, config: ServerConfig) -> io::Result<Self> {
+        let endpoint = Endpoint::server(config.crypto.clone(), addr)?;
+        let (sender, receiver) = mpsc::channel(64);
+        let incoming = endpoint.clone();
+        let driver = tokio::spawn(async move {
+            let mut peers = JoinSet::new();
+            loop {
+                tokio::select! {
+                    conn = incoming.accept() => {
+                        let Some(conn) = conn else { break };
+                        if peers.len() >= 32 { conn.refuse(); continue; }
+                        let sender = sender.clone();
+                        let config = config.clone();
+                        peers.spawn(async move {
+                            let rate = Arc::new(crate::congestion::Rate::default());
+                            let mut quic = config.crypto.clone();
+                            quic.transport = transport(rate.clone());
+                            let connecting = conn.accept_with(Arc::new(quic)).map_err(io::Error::other)?;
+                            let conn = deadline(async { connecting.await.map_err(io::Error::other) }).await?;
+                            serve_peer(conn, config, rate, sender).await
+                        });
+                    }
+                    Some(_) = peers.join_next(), if !peers.is_empty() => {}
+                }
+            }
+        });
+        Ok(Self {
+            endpoint,
+            requests: Mutex::new(receiver),
+            driver,
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    pub async fn accept(&self) -> io::Result<Request> {
+        self.requests
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| invalid("Hysteria2 server closed"))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.endpoint.close(0x100u32.into(), b"");
+        self.driver.abort();
+    }
+}
+
+async fn serve_peer(
+    conn: Connection,
+    config: ServerConfig,
+    rate: Arc<crate::congestion::Rate>,
+    sender: mpsc::Sender<Request>,
+) -> io::Result<()> {
+    // The H3 connection owns control streams. Keep it alive while the raw proxy streams
+    // are active and let only one consumer accept bidirectional streams at any instant.
+    let _h3 = deadline(authorize(&conn, &config, &rate)).await?;
+    let router = Router::new(conn.clone());
+    let mut tasks = JoinSet::new();
+    tasks.spawn({
+        let sender = sender.clone();
+        async move {
+            router.run(Some(sender)).await;
+            Ok(())
+        }
+    });
+    loop {
+        tokio::select! {
+            streams = conn.accept_bi() => {
+                let (send, recv) = streams.map_err(io::Error::other)?;
+                if tasks.len() > 64 { continue; }
+                let sender = sender.clone();
+                tasks.spawn(deadline(async move {
+                    let request = tcp_request(send, recv).await?;
+                    sender.send(Request::Tcp(request)).await.map_err(|_| invalid("Hysteria2 server closed"))
+                }));
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+}
+
+async fn authorize(
+    conn: &Connection,
+    config: &ServerConfig,
+    rate: &crate::congestion::Rate,
+) -> io::Result<h3::server::Connection<h3_quinn::Connection, Bytes>> {
+    let mut h3 = h3::server::builder()
+        .max_field_section_size(16_384)
+        .build(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(io::Error::other)?;
+    let resolver = h3
+        .accept()
+        .await
+        .map_err(io::Error::other)?
+        .ok_or_else(|| invalid("missing Hysteria2 auth"))?;
+    let (req, mut stream) = resolver.resolve_request().await.map_err(io::Error::other)?;
+    let password = req
+        .headers()
+        .get("hysteria-auth")
+        .map(|v| v.as_bytes())
+        .unwrap_or_default();
+    let matched = config
+        .passwords
+        .iter()
+        .fold(0u8, |acc, p| acc | p.as_bytes().ct_eq(password).unwrap_u8());
+    let peer_rate = req
+        .headers()
+        .get("hysteria-cc-rx")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v <= crate::congestion::MAX_RATE);
+    let valid = matched == 1
+        && req.method() == http::Method::POST
+        && req.uri().scheme_str() == Some("https")
+        && req.uri().authority().map(|a| a.as_str()) == Some("hysteria")
+        && req.uri().path_and_query().map(|v| v.as_str()) == Some("/auth")
+        && peer_rate.is_some()
+        && !(config.ignore_client_bandwidth
+            && config.receive_bytes_per_second > 0
+            && peer_rate == Some(0));
+    let response = if valid {
+        let requested = peer_rate.unwrap_or(0);
+        let adaptive_only = config.ignore_client_bandwidth && config.receive_bytes_per_second == 0;
+        let tx = if adaptive_only || requested == 0 {
+            0
+        } else if config.transmit_bytes_per_second == 0 {
+            requested
+        } else {
+            requested.min(config.transmit_bytes_per_second)
+        };
+        rate.set(tx);
+        let receive_header = if tx == 0 {
+            "auto".to_owned()
+        } else {
+            config.receive_bytes_per_second.to_string()
+        };
+        http::Response::builder()
+            .status(233)
+            .header("hysteria-udp", "true")
+            .header("hysteria-cc-rx", receive_header)
+    } else {
+        http::Response::builder().status(404)
+    }
+    .body(())
+    .map_err(io::Error::other)?;
+    stream
+        .send_response(response)
+        .await
+        .map_err(io::Error::other)?;
+    stream.finish().await.map_err(io::Error::other)?;
+    if !valid {
+        // Let the peer consume the HTTP error before closing QUIC. The enclosing deadline
+        // also bounds clients which leave this request pending.
+        conn.closed().await;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Hysteria2 authentication rejected",
+        ));
+    }
+    Ok(h3)
+}
+
+async fn tcp_request(send: SendStream, mut recv: RecvStream) -> io::Result<TcpRequest> {
+    if wire::number(&mut recv).await? != 0x401 {
+        return Err(invalid("invalid Hysteria2 stream type"));
+    }
+    let destination = String::from_utf8(wire::field(&mut recv, wire::MAX_ADDRESS).await?)
+        .map_err(|_| invalid("invalid Hysteria2 destination"))?;
+    wire::address(&destination)?;
+    wire::field(&mut recv, 4096).await?;
+    Ok(TcpRequest {
+        destination,
+        stream: Stream {
+            send,
+            recv,
+            _client: None,
+        },
+    })
+}

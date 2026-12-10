@@ -1,0 +1,189 @@
+use mvpn_core::{Apply, Config, Engine, Mode};
+use serde_json::json;
+use std::{io, net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+
+fn cfg(interrupt: bool, deny: bool) -> Config {
+    let mut rules = vec![json!({"clash_mode":"Direct","outbound":"direct"})];
+    if deny {
+        rules.push(json!({"action":"reject","network":"tcp"}));
+    }
+    Config::parse(&json!({
+        "inbounds":[{"type":"socks","tag":"test","listen":"127.0.0.1","listen_port":0}],
+        "outbounds":[{"type":"selector","tag":"choice","outbounds":["direct","deny"],"interrupt_exist_connections":interrupt},
+                     {"type":"block","tag":"deny"},{"type":"direct","tag":"direct"}],
+        "route":{"rules":rules,"final":"choice"}
+    }).to_string()).unwrap()
+}
+async fn echo() -> SocketAddr {
+    let s = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = s.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = s.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = c.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    a
+}
+async fn connect(proxy: SocketAddr, dst: SocketAddr) -> io::Result<TcpStream> {
+    let mut c = TcpStream::connect(proxy).await?;
+    c.write_all(&[5, 1, 0]).await?;
+    let mut method = [0; 2];
+    c.read_exact(&mut method).await?;
+    assert_eq!(method, [5, 0]);
+    let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    req.extend(dst.port().to_be_bytes());
+    c.write_all(&req).await?;
+    let mut status = [0; 10];
+    c.read_exact(&mut status).await?;
+    if status[1] != 0 {
+        return Err(io::Error::other("rejected"));
+    }
+    Ok(c)
+}
+async fn roundtrip(c: &mut TcpStream) {
+    c.write_all(b"hello").await.unwrap();
+    let mut reply = [0; 5];
+    c.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"hello");
+}
+#[tokio::test]
+async fn reload_selector_preserve_interrupt_and_stale_revisions() {
+    timeout(Duration::from_secs(8), async {
+        let echo = echo().await;
+        let engine = Engine::start(cfg(false, false)).await.unwrap();
+        let proxy = engine.listeners()[0].1;
+        let mut old = connect(proxy, echo).await.unwrap();
+        roundtrip(&mut old).await;
+        assert_eq!(engine.transferred_bytes(), (5, 5));
+        assert_eq!(engine.connections()[0].received_bytes, 5);
+        engine.select("choice", "deny").unwrap();
+        assert!(connect(proxy, echo).await.is_err());
+        roundtrip(&mut old).await;
+        engine
+            .probe("direct", "127.0.0.1", echo.port(), b"probe", b"probe")
+            .await
+            .unwrap();
+        assert!(connect(proxy, echo).await.is_err());
+        assert_eq!(
+            engine
+                .apply_revision(cfg(true, true), Some(1))
+                .await
+                .unwrap(),
+            Apply::Applied(2)
+        );
+        assert!(
+            engine
+                .apply_revision(cfg(true, false), Some(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            engine.apply(Config::parse("{}").unwrap()).await.unwrap(),
+            Apply::RestartRequired
+        );
+        assert_eq!(engine.status().revision, 2);
+        roundtrip(&mut old).await;
+        engine.select("choice", "direct").unwrap();
+        let mut b = [0];
+        assert_eq!(old.read(&mut b).await.unwrap(), 0);
+        assert!(connect(proxy, echo).await.is_err());
+        engine.set_mode(Mode::Direct);
+        let mut new = connect(proxy, echo).await.unwrap();
+        roundtrip(&mut new).await;
+        new.shutdown().await.unwrap();
+        assert_eq!(new.read(&mut b).await.unwrap(), 0);
+        engine.shutdown().await;
+        TcpListener::bind(proxy).await.unwrap();
+    })
+    .await
+    .unwrap()
+}
+#[test]
+fn invalid_config_paths_and_redaction() {
+    for (value, path) in [
+        (
+            r#"{"outbounds":[{"type":"direct","tls":{"private_key":"never-print"}}]}"#,
+            "$/outbounds/0/tls",
+        ),
+        (
+            r#"{"outbounds":[{"type":"selector","tag":"s","outbounds":["s"]}]}"#,
+            "$/outbounds/0/outbounds",
+        ),
+        (
+            r#"{"outbounds":[{"type":"selector","outbounds":["missing"]}]}"#,
+            "$/outbounds/0/outbounds/0",
+        ),
+        (
+            r#"{"inbounds":[{"type":"mixed","tag":"x"},{"type":"socks","tag":"x"}]}"#,
+            "$/inbounds/1/tag",
+        ),
+        (
+            r#"{"inbounds":[{"type":"http","listen_port":80},{"type":"mixed","listen":"0.0.0.0","listen_port":80}]}"#,
+            "$/inbounds/1/listen_port",
+        ),
+        (r#"{"route":{"final":"never-print"}}"#, "$/route/final"),
+        (
+            r#"{"dns":{"servers":[{"type":"udp","server":"127.0.0.1","detour":"unknown"}]}}"#,
+            "$/dns/servers/0/detour",
+        ),
+    ] {
+        let e = Config::parse(value).err().unwrap();
+        assert_eq!(e.path, path, "{e}");
+        assert!(!e.to_string().contains("never-print"));
+    }
+    assert!(Config::parse(r#"{"route":{},"route":{}}"#).is_err());
+    Config::parse(
+        r#"{"inbounds":[{"type":"mixed","tag":"a"}],"outbounds":[{"type":"direct","tag":"a"}]}"#,
+    )
+    .unwrap();
+}
+#[tokio::test]
+async fn failed_start_releases_earlier_listeners() {
+    let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    let cfg = Config::parse(
+        &json!({"inbounds":[{"type":"mixed","listen_port":addr.port()},
+        {"type":"mixed","listen_port":busy.local_addr().unwrap().port()}]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(Engine::start(cfg).await.is_err());
+    TcpListener::bind(addr).await.unwrap();
+}
+#[tokio::test]
+async fn urltest_uses_measured_member_and_forwards_payload() {
+    timeout(Duration::from_secs(8),async{
+        let web=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port=web.local_addr().unwrap().port();
+        tokio::spawn(async move{loop{
+            let(mut c,_)=web.accept().await.unwrap();
+            tokio::spawn(async move{let mut b=[0;512];let n=c.read(&mut b).await.unwrap();
+                assert!(b[..n].starts_with(b"HEAD /health "));
+                c.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+            });
+        }});
+        let busy=TcpListener::bind("127.0.0.1:0").await.unwrap();let bad=busy.local_addr().unwrap().port();
+        // Keep the address reserved and close every attempt without a SOCKS handshake.
+        tokio::spawn(async move{loop{drop(busy.accept().await.unwrap());}});
+        let cfg=Config::parse(&json!({"inbounds":[{"type":"socks","tag":"in"}],"outbounds":[
+            {"type":"urltest","tag":"auto","outbounds":["broken","good"],"url":format!("http://127.0.0.1:{http_port}/health"),"interval":"1s"},
+            {"type":"socks","tag":"broken","server":"127.0.0.1","server_port":bad,"network":"tcp"},
+            {"type":"direct","tag":"good"}]}).to_string()).unwrap();
+        let engine=Engine::start(cfg).await.unwrap();
+        while !engine.probe_delays("auto").unwrap().contains_key("good"){tokio::time::sleep(Duration::from_millis(10)).await;}
+        let address=echo().await;
+        let mut c=connect(engine.listeners()[0].1,address).await.unwrap();roundtrip(&mut c).await;
+        assert_eq!(engine.connections()[0].outbound,"good");
+        engine.shutdown().await;
+    }).await.unwrap()
+}

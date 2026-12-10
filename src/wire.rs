@@ -1,0 +1,132 @@
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub(crate) fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+pub(crate) fn valid_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || (!host.is_empty()
+            && host.len() <= 253
+            && host.trim_end_matches('.').split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            }))
+}
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct Target {
+    pub host: String,
+    pub port: u16,
+}
+impl Target {
+    pub fn new(host: &str, port: u16) -> io::Result<Self> {
+        if port == 0 || !valid_host(host) {
+            return Err(invalid("invalid destination"));
+        }
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+        })
+    }
+    pub fn parse(addr: &str) -> io::Result<Self> {
+        let auth: hyper::http::uri::Authority =
+            addr.parse().map_err(|_| invalid("invalid authority"))?;
+        if addr.contains('@') {
+            return Err(invalid("userinfo in destination"));
+        }
+        Self::new(
+            auth.host().trim_matches(['[', ']']),
+            auth.port_u16()
+                .ok_or_else(|| invalid("missing destination port"))?,
+        )
+    }
+    pub fn authority(&self) -> String {
+        match self.host.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, self.port).to_string(),
+            Err(_) => format!("{}:{}", self.host, self.port),
+        }
+    }
+}
+
+pub(crate) async fn read_addr<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(String, u16)> {
+    let host = match r.read_u8().await? {
+        1 => {
+            let mut ip = [0; 4];
+            r.read_exact(&mut ip).await?;
+            Ipv4Addr::from(ip).to_string()
+        }
+        4 => {
+            let mut ip = [0; 16];
+            r.read_exact(&mut ip).await?;
+            Ipv6Addr::from(ip).to_string()
+        }
+        3 => {
+            let n = r.read_u8().await?;
+            let mut buf = vec![0; n.into()];
+            r.read_exact(&mut buf).await?;
+            String::from_utf8(buf).map_err(|_| invalid("invalid SOCKS hostname"))?
+        }
+        _ => return Err(invalid("unknown SOCKS address type")),
+    };
+    Ok((host, r.read_u16().await?))
+}
+pub(crate) fn encode_addr(host: &str, port: u16, buf: &mut Vec<u8>) -> io::Result<()> {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            buf.push(1);
+            buf.extend(ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            buf.push(4);
+            buf.extend(ip.octets());
+        }
+        Err(_) if valid_host(host) => {
+            buf.extend([3, host.len() as u8]);
+            buf.extend(host.as_bytes())
+        }
+        _ => return Err(invalid("invalid SOCKS hostname")),
+    }
+    buf.extend(port.to_be_bytes());
+    Ok(())
+}
+pub(crate) async fn socks_client<S: AsyncWrite + AsyncRead + Unpin>(
+    mut stream: S,
+    dst: &Target,
+    username: &str,
+    password: &str,
+) -> io::Result<S> {
+    let method = if username.is_empty() { 0 } else { 2 };
+    stream.write_all(&[5, 1, method]).await?;
+    let mut reply = [0; 2];
+    stream.read_exact(&mut reply).await?;
+    if reply != [5, method] {
+        return Err(invalid("SOCKS authentication negotiation failed"));
+    }
+    if method == 2 {
+        let mut auth = vec![1, username.len() as u8];
+        auth.extend(username.as_bytes());
+        auth.push(password.len() as u8);
+        auth.extend(password.as_bytes());
+        stream.write_all(&auth).await?;
+        stream.read_exact(&mut reply).await?;
+        if reply != [1, 0] {
+            return Err(invalid("SOCKS authentication failed"));
+        }
+    }
+    let mut request = vec![5, 1, 0];
+    encode_addr(&dst.host, dst.port, &mut request)?;
+    stream.write_all(&request).await?;
+    let mut status = [0; 3];
+    stream.read_exact(&mut status).await?;
+    if status != [5, 0, 0] {
+        return Err(io::Error::other("SOCKS connect failed"));
+    }
+    read_addr(&mut stream).await?;
+    Ok(stream)
+}

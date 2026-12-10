@@ -1,0 +1,138 @@
+use crate::{
+    config::Inbound,
+    engine::{DEADLINE, Shared},
+    wire::Target,
+};
+use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    header,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use std::{convert::Infallible, io, sync::Arc};
+use tokio::{net::TcpStream, time::timeout};
+
+type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+fn response(status: StatusCode) -> Response<Body> {
+    let mut r = Response::new(Empty::<Bytes>::new().map_err(|e| match e {}).boxed_unsync());
+    *r.status_mut() = status;
+    r
+}
+pub(crate) async fn serve(
+    shared: Arc<Shared>,
+    inbound: Arc<Inbound>,
+    tcp: TcpStream,
+) -> io::Result<()> {
+    let service = service_fn(move |req| {
+        let shared = shared.clone();
+        let inbound = inbound.clone();
+        async move { Ok::<_, Infallible>(handle(shared, inbound, req).await.unwrap_or_else(response)) }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(DEADLINE)
+        .max_buf_size(32768)
+        .serve_connection(TokioIo::new(tcp), service)
+        .with_upgrades()
+        .await
+        .map_err(|_| io::Error::other("HTTP connection ended"))
+}
+fn strip_hop_headers(headers: &mut header::HeaderMap) {
+    let named = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|v| header::HeaderName::from_bytes(v.trim().as_bytes()).ok())
+        .collect::<Vec<_>>();
+    for key in named {
+        headers.remove(key);
+    }
+    for key in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+        "trailer",
+    ] {
+        headers.remove(key);
+    }
+}
+async fn handle(
+    shared: Arc<Shared>,
+    inbound: Arc<Inbound>,
+    mut req: Request<Incoming>,
+) -> Result<Response<Body>, StatusCode> {
+    if !crate::proxy::basic_auth(
+        &inbound.users,
+        req.headers().get(header::PROXY_AUTHORIZATION),
+    ) {
+        let mut r = response(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+        r.headers_mut().insert(
+            header::PROXY_AUTHENTICATE,
+            header::HeaderValue::from_static("Basic realm=\"proxy\""),
+        );
+        return Ok(r);
+    }
+    let tunnel = req.method() == Method::CONNECT;
+    if !tunnel && req.uri().scheme_str() != Some("http") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let authority = req
+        .uri()
+        .authority()
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .clone();
+    if authority.as_str().contains('@') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let port = if tunnel {
+        authority.port_u16().ok_or(StatusCode::BAD_REQUEST)?
+    } else {
+        authority.port_u16().unwrap_or(80)
+    };
+    let dst = Target::new(authority.host().trim_matches(['[', ']']), port)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let flow = shared
+        .flow(&inbound.tag, &dst, "tcp", None)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let stream = flow.open_tcp().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if tunnel {
+        let upgrade = hyper::upgrade::on(&mut req);
+        shared.tasks.spawn(async move{
+            tokio::select!{_=flow.cancel.cancelled()=>{},r=timeout(DEADLINE,upgrade)=>if let Ok(Ok(socket))=r{let _=flow.relay(TokioIo::new(socket),stream).await;}}
+        });
+        return Ok(response(StatusCode::OK));
+    }
+    let uri = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |s| s.as_str())
+        .parse()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    *req.uri_mut() = uri;
+    strip_hop_headers(req.headers_mut());
+    req.headers_mut().insert(
+        header::HOST,
+        header::HeaderValue::from_str(authority.as_str()).map_err(|_| StatusCode::BAD_REQUEST)?,
+    );
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    shared.tasks.spawn(async move {
+        tokio::select! {_=flow.cancel.cancelled()=>{},_=connection=>{}}
+    });
+    let mut r = timeout(DEADLINE, sender.send_request(req))
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    strip_hop_headers(r.headers_mut());
+    Ok(r.map(BodyExt::boxed_unsync))
+}

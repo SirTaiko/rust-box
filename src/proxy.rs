@@ -1,0 +1,280 @@
+use crate::{
+    config::{Inbound, User},
+    datagram::{Packet, dispatch},
+    engine::{DEADLINE, Shared, UDP_IDLE},
+    vless,
+    wire::{Target, encode_addr, invalid, read_addr},
+};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+    sync::mpsc,
+    time::timeout,
+};
+
+pub(crate) enum Accepted {
+    Tcp(TcpStream),
+    Hy(mvpn_hysteria2::Request),
+}
+
+fn credentials(users: &[User], login: &[u8], password: &[u8]) -> bool {
+    users.iter().fold(0u8, |ok, u| {
+        ok | (u.username.as_bytes().ct_eq(login) & u.password.as_bytes().ct_eq(password))
+            .unwrap_u8()
+    }) != 0
+}
+pub(crate) async fn serve(
+    shared: &Arc<Shared>,
+    inbound: &Arc<Inbound>,
+    accepted: Accepted,
+) -> io::Result<()> {
+    match accepted {
+        Accepted::Tcp(mut tcp) => {
+            let kind = if inbound.kind == "mixed" {
+                let mut first = [0];
+                if timeout(DEADLINE, tcp.peek(&mut first)).await?? == 0 {
+                    return Ok(());
+                }
+                if first[0] == 5 { "socks" } else { "http" }
+            } else {
+                &inbound.kind
+            };
+            match kind {
+                "http" => crate::http::serve(shared.clone(), inbound.clone(), tcp).await,
+                "socks" => socks(shared, inbound, tcp).await,
+                "vless" => {
+                    if inbound.tls.reality.is_some() {
+                        return vless::server::serve(
+                            shared,
+                            inbound,
+                            tcp,
+                            &inbound.reality_server()?,
+                        )
+                        .await;
+                    }
+                    let users = inbound
+                        .users
+                        .iter()
+                        .map(|u| vless::parse_uuid(&u.uuid))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    let req = timeout(DEADLINE, vless::accept(&mut tcp, &users)).await??;
+                    let dst = Target::new(&req.host, req.port)?;
+                    match req.command {
+                        vless::Command::Tcp => {
+                            let flow = shared.flow(&inbound.tag, &dst, "tcp", None).await?;
+                            let stream = flow.open_tcp().await?;
+                            vless::respond(&mut tcp).await?;
+                            flow.relay(tcp, stream).await
+                        }
+                        vless::Command::Udp => {
+                            vless::respond(&mut tcp).await?;
+                            let (mut r, mut w) = tcp.into_split();
+                            let (tx, rx) = mpsc::channel(4);
+                            let (back, mut result) = mpsc::channel::<Packet>(4);
+                            let up = async {
+                                loop {
+                                    let d = timeout(UDP_IDLE, vless::read_packet(&mut r)).await??;
+                                    tx.send((dst.clone(), d))
+                                        .await
+                                        .map_err(|_| invalid("UDP handler closed"))?;
+                                }
+                            };
+                            let down = async {
+                                while let Some((_, data)) = result.recv().await {
+                                    vless::write_packet(&mut w, &data).await?;
+                                }
+                                Ok(())
+                            };
+                            tokio::select! {r=up=>r,r=down=>r,_=dispatch(shared,&inbound.tag,rx,back)=>Ok(())}
+                        }
+                    }
+                }
+                _ => Err(invalid("unknown inbound")),
+            }
+        }
+        Accepted::Hy(mvpn_hysteria2::Request::Tcp(req)) => {
+            let dst = Target::parse(req.destination())?;
+            let result = async {
+                let flow = shared.flow(&inbound.tag, &dst, "tcp", None).await?;
+                let stream = flow.open_tcp().await?;
+                Ok::<_, io::Error>((flow, stream))
+            }
+            .await;
+            match result {
+                Ok((flow, stream)) => flow.relay(req.accept().await?, stream).await,
+                Err(e) => {
+                    req.reject().await?;
+                    Err(e)
+                }
+            }
+        }
+        Accepted::Hy(mvpn_hysteria2::Request::Udp(mut session)) => {
+            let (tx, rx) = mpsc::channel(4);
+            let (back, mut result) = mpsc::channel::<Packet>(4);
+            let io = async {
+                loop {
+                    tokio::select! {
+                        _=tokio::time::sleep(UDP_IDLE)=>return Ok(()),
+                        got=session.recv()=>{let (a,d)=got?;let _=tx.try_send((Target::parse(&a)?,d));}
+                        resp=result.recv()=>{let Some((a,d))=resp else{return Ok(())};session.send(&a.authority(),&d)?;}
+                    }
+                }
+            };
+            tokio::select! {r=io=>r,_=dispatch(shared,&inbound.tag,rx,back)=>Ok(())}
+        }
+    }
+}
+
+async fn read_login(tcp: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let n = tcp.read_u8().await? as usize;
+    let mut buf = vec![0; n];
+    tcp.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+async fn handshake(tcp: &mut TcpStream, users: &[User]) -> io::Result<(u8, String, u16)> {
+    if tcp.read_u8().await? != 5 {
+        return Err(invalid("SOCKS5 required"));
+    }
+    let methods = read_login(tcp).await?;
+    let method = if users.is_empty() { 0 } else { 2 };
+    let chosen = if methods.contains(&method) {
+        method
+    } else {
+        255
+    };
+    tcp.write_all(&[5, chosen]).await?;
+    if chosen == 255 {
+        return Err(invalid("no acceptable authentication method"));
+    }
+    if chosen == 2 {
+        if tcp.read_u8().await? != 1 {
+            return Err(invalid("invalid SOCKS authentication version"));
+        }
+        let username = read_login(tcp).await?;
+        let password = read_login(tcp).await?;
+        let ok = credentials(users, &username, &password);
+        tcp.write_all(&[1, u8::from(!ok)]).await?;
+        if !ok {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS authentication failed",
+            ));
+        }
+    }
+    let mut msg = [0; 3];
+    tcp.read_exact(&mut msg).await?;
+    if msg[0] != 5 || msg[2] != 0 {
+        return Err(invalid("invalid SOCKS request"));
+    }
+    let (host, port) = read_addr(tcp).await?;
+    Ok((msg[1], host, port))
+}
+async fn reply(tcp: &mut TcpStream, status: u8, addr: SocketAddr) -> io::Result<()> {
+    let mut msg = vec![5, status, 0];
+    encode_addr(&addr.ip().to_string(), addr.port(), &mut msg)?;
+    tcp.write_all(&msg).await
+}
+async fn socks(shared: &Arc<Shared>, inbound: &Inbound, mut tcp: TcpStream) -> io::Result<()> {
+    let (cmd, host, port) = timeout(DEADLINE, handshake(&mut tcp, &inbound.users)).await??;
+    let zero = SocketAddr::from(([0, 0, 0, 0], 0));
+    match cmd {
+        1 => {
+            let dst = Target::new(&host, port)?;
+            let result = async {
+                let flow = shared.flow(&inbound.tag, &dst, "tcp", None).await?;
+                let stream = flow.open_tcp().await?;
+                Ok::<_, io::Error>((flow, stream))
+            }
+            .await;
+            match result {
+                Ok((flow, stream)) => {
+                    reply(&mut tcp, 0, zero).await?;
+                    flow.relay(tcp, stream).await
+                }
+                Err(e) => {
+                    reply(
+                        &mut tcp,
+                        if e.kind() == io::ErrorKind::PermissionDenied {
+                            2
+                        } else {
+                            5
+                        },
+                        zero,
+                    )
+                    .await?;
+                    Err(e)
+                }
+            }
+        }
+        3 => {
+            let peer = tcp.peer_addr()?.ip();
+            if !host
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified() || ip == peer)
+            {
+                reply(&mut tcp, 2, zero).await?;
+                return Err(invalid("invalid UDP source"));
+            }
+            let socket = UdpSocket::bind((tcp.local_addr()?.ip(), 0)).await?;
+            reply(&mut tcp, 0, socket.local_addr()?).await?;
+            let mut client = (port != 0).then(|| SocketAddr::new(peer, port));
+            let (tx, rx) = mpsc::channel(4);
+            let (back, mut result) = mpsc::channel::<Packet>(4);
+            let mut buf = vec![0; 65535];
+            let mut control = [0; 1];
+            let io = async {
+                loop {
+                    tokio::select! {
+                        _=tokio::time::sleep(UDP_IDLE)=>return Ok(()),
+                        _=tcp.read(&mut control)=>return Ok(()),
+                        dat=socket.recv_from(&mut buf)=>{
+                            let (n,from)=dat?;
+                            if from.ip()!=peer || client.is_some_and(|c|c!=from) || !buf[..n].starts_with(&[0,0,0]) {continue;}
+                            let mut data=&buf[3..n];let Ok((host,port))=read_addr(&mut data).await else {continue};
+                            let Ok(dst)=Target::new(&host,port) else {continue};
+                            client=Some(from);let _=tx.try_send((dst,data.to_vec()));
+                        }
+                        packet=result.recv()=>{
+                            let Some((src,data))=packet else{return Ok(())};let Some(peer)=client else{continue};
+                            let mut reply=vec![0,0,0];encode_addr(&src.host,src.port,&mut reply)?;reply.extend(data);
+                            if reply.len()<=65_507 {socket.send_to(&reply,peer).await?;}
+                        }
+                    }
+                }
+            };
+            tokio::select! {r=io=>r,_=dispatch(shared,&inbound.tag,rx,back)=>Ok(())}
+        }
+        _ => {
+            reply(&mut tcp, 7, zero).await?;
+            Err(invalid("unsupported SOCKS command"))
+        }
+    }
+}
+pub(crate) fn basic_auth(users: &[User], header: Option<&hyper::header::HeaderValue>) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if users.is_empty() {
+        return true;
+    }
+    let Some((scheme, token)) = header
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+    else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let Ok(bytes) = STANDARD.decode(token) else {
+        return false;
+    };
+    let Some(pos) = bytes.iter().position(|b| *b == b':') else {
+        return false;
+    };
+    credentials(users, &bytes[..pos], &bytes[pos + 1..])
+}

@@ -1,0 +1,310 @@
+use super::*;
+use bytes::Bytes;
+use hickory_proto::rr::{
+    Record,
+    rdata::{A, CNAME},
+};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::{Value, json};
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        self,
+        pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+    },
+};
+
+fn resolver(cfg: Value) -> Resolver {
+    let mut cfg: DnsConfig = serde_json::from_value(cfg).unwrap();
+    cfg.validate(&HashMap::from([("vpn".to_owned(), 0)]), Path::new("."))
+        .unwrap();
+    Resolver::new(cfg).unwrap()
+}
+fn answer(bytes: &[u8], ip: Ipv4Addr) -> Vec<u8> {
+    let mut msg = Message::from_vec(bytes).unwrap();
+    let q = msg.query().unwrap().name().clone();
+    msg.set_message_type(MessageType::Response);
+    // Reject unrelated answers even when they precede the requested RRset.
+    msg.add_answer(Record::from_rdata(
+        Name::from_ascii("unrelated.invalid.").unwrap(),
+        60,
+        RData::A(A(Ipv4Addr::LOCALHOST)),
+    ));
+    let alias = Name::from_ascii("answer.test.").unwrap();
+    msg.add_answer(Record::from_rdata(
+        q,
+        60,
+        RData::CNAME(CNAME(alias.clone())),
+    ));
+    msg.add_answer(Record::from_rdata(alias, 30, RData::A(A(ip))));
+    msg.to_vec().unwrap()
+}
+#[derive(Default)]
+struct Egress {
+    calls: Mutex<Vec<(SocketAddr, Option<String>)>>,
+}
+impl DnsDial for Egress {
+    async fn udp<'a>(
+        &'a self,
+        destination: SocketAddr,
+        detour: Option<&'a str>,
+        request: &'a [u8],
+    ) -> io::Result<Vec<u8>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((destination, detour.map(str::to_owned)));
+        if destination.port() == 5303 {
+            return Err(io::Error::other("egress unavailable"));
+        }
+        Ok(answer(
+            request,
+            if detour.is_some() {
+                Ipv4Addr::new(192, 0, 2, 1)
+            } else {
+                Ipv4Addr::new(192, 0, 2, 2)
+            },
+        ))
+    }
+    async fn tcp<'a>(
+        &'a self,
+        destination: SocketAddr,
+        detour: Option<&'a str>,
+    ) -> io::Result<Stream> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((destination, detour.map(str::to_owned)));
+        Ok(Box::new(TcpStream::connect(destination).await?))
+    }
+}
+#[tokio::test]
+async fn domain_roles_cache_context_and_failed_detour() {
+    let r = resolver(
+        json!({"servers":[{"type":"udp","tag":"public","server":"127.0.0.1","server_port":5301},{"type":"udp","tag":"private","server":"127.0.0.1","server_port":5302,"detour":"vpn"},{"type":"udp","tag":"down","server":"127.0.0.1","server_port":5303,"detour":"vpn"}],"rules":[{"domain_suffix":".private.test","server":"private"},{"domain":"failed.test","server":"down"}],"strategy":"ipv4_only"}),
+    );
+    let d = Egress::default();
+    for (name, expected) in [
+        ("private.test", 2),
+        ("api.PrIVate.test", 1),
+        ("api.private.test.", 1),
+        ("notprivate.test", 2),
+    ] {
+        let got = r.lookup(name, None, "Rule", 1, &d).await.unwrap();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, expected))]);
+    }
+    assert_eq!(d.calls.lock().unwrap().len(), 3);
+    r.lookup("api.private.test", None, "Rule", 2, &d)
+        .await
+        .unwrap();
+    r.lookup("api.private.test", Some("public"), "Rule", 2, &d)
+        .await
+        .unwrap();
+    assert!(r.lookup("failed.test", None, "Rule", 2, &d).await.is_err());
+    let calls = d.calls.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.last().unwrap().1.as_deref(), Some("vpn"));
+}
+
+#[tokio::test]
+async fn dot_and_both_doh_versions_verify_tls_and_send_payloads() {
+    for protocol in ["dot", "http/1.1", "h2", "wrong-name"] {
+        let pair = rcgen::generate_simple_self_signed(vec!["resolver.test".into()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()));
+        let mut tls = rustls::ServerConfig::builder_with_provider(super::transport::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![pair.cert.der().clone()], key)
+            .unwrap();
+        let https = matches!(protocol, "h2" | "http/1.1");
+        if https {
+            tls.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let handshake = TlsAcceptor::from(Arc::new(tls)).accept(socket).await;
+            if protocol == "wrong-name" {
+                assert!(handshake.is_err());
+                return;
+            }
+            let mut socket = handshake.unwrap();
+            if https {
+                assert_eq!(
+                    socket.get_ref().1.alpn_protocol(),
+                    Some(protocol.as_bytes())
+                );
+                let svc = hyper::service::service_fn(
+                    |req: hyper::Request<hyper::body::Incoming>| async {
+                        assert_eq!(req.method(), "POST");
+                        assert_eq!(req.uri().path(), "/lookup");
+                        let packet = req.into_body().collect().await?.to_bytes();
+                        let data = answer(&packet, Ipv4Addr::new(192, 0, 2, 9));
+                        Ok::<_, hyper::Error>(
+                            hyper::Response::builder()
+                                .header("content-type", "application/dns-message")
+                                .body(Full::new(Bytes::from(data)))
+                                .unwrap(),
+                        )
+                    },
+                );
+                if protocol == "h2" {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), svc)
+                        .await;
+                } else {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), svc)
+                        .await;
+                }
+            } else {
+                let mut packet = vec![0; socket.read_u16().await.unwrap().into()];
+                socket.read_exact(&mut packet).await.unwrap();
+                let reply = answer(&packet, Ipv4Addr::new(192, 0, 2, 9));
+                socket.write_u16(reply.len() as u16).await.unwrap();
+                socket.write_all(&reply).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let mut cfg = json!({"type":if https{"https"}else{"tls"},"server":"127.0.0.1","server_port":port,"detour":"vpn","tls":{"enabled":true,"server_name":if protocol=="wrong-name"{"other.test"}else{"resolver.test"},"certificate":pair.cert.pem()}});
+        if https {
+            cfg["path"] = json!("/lookup");
+        }
+        let resolver = resolver(json!({"servers":[cfg],"strategy":"ipv4_only"}));
+        let d = Egress::default();
+        let result = resolver.lookup("hello.test", None, "Rule", 0, &d).await;
+        if protocol == "wrong-name" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9))]
+            );
+        }
+        assert_eq!(d.calls.lock().unwrap().len(), 1);
+        assert_eq!(d.calls.lock().unwrap()[0].1.as_deref(), Some("vpn"));
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fakeip_survives_reload_without_reassigning_live_addresses() {
+    let cache =
+        std::env::temp_dir().join(format!("mvpn-test-{:016x}.db", getrandom::u64().unwrap()));
+    let mut filename = cache.as_os_str().to_owned();
+    filename.push(".mvpn-fakeip.sqlite3");
+    let sidecar = Path::new(&filename);
+    let mut cfg:DnsConfig=serde_json::from_value(json!({"servers":[{"type":"udp","tag":"real","server":"127.0.0.1"},{"type":"fakeip","tag":"synthetic","inet4_range":"198.18.0.0/29"}],"strategy":"ipv4_only","rules":[{"query_type":["A"],"server":"synthetic"},{"query_type":["HTTPS","SVCB"],"action":"predefined","rcode":"NOERROR"}]})).unwrap();
+    assert!(
+        cfg.clone()
+            .validate(&HashMap::new(), Path::new("."))
+            .is_err()
+    );
+    cfg.configure_cache(Some(cache.clone()));
+    cfg.validate(&HashMap::new(), Path::new(".")).unwrap();
+    assert!(!cache.exists() && !sidecar.exists());
+    let make_query = |name: &str, ty: RecordType| {
+        let mut m = Message::new();
+        m.set_id(901)
+            .set_recursion_desired(true)
+            .add_query(Query::query(Name::from_ascii(name).unwrap(), ty));
+        m.to_vec().unwrap()
+    };
+    async fn lookup_fake(r: &Resolver, packet: Vec<u8>, dns: &Egress) -> IpAddr {
+        let wire = r.exchange_udp(&packet, "Rule", dns).await.unwrap();
+        let m = Message::from_vec(&wire).unwrap();
+        assert_eq!(m.id(), 901);
+        let RData::A(a) = m.answers()[0].data() else {
+            panic!("expected FakeIP A record")
+        };
+        IpAddr::V4(a.0)
+    }
+    let dns = Egress::default();
+    let first = Resolver::new(cfg.clone()).unwrap();
+    let a = lookup_fake(&first, make_query("ONE.test.", RecordType::A), &dns).await;
+    assert_eq!(first.reverse(a).unwrap().as_deref(), Some("one.test"));
+    assert!(first.reverse("198.18.0.6".parse().unwrap()).is_err());
+    assert!(
+        first
+            .reverse("192.0.2.1".parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let second = Resolver::new(cfg.clone()).unwrap();
+    let (b, c) = tokio::join!(
+        lookup_fake(&first, make_query("b.test.", RecordType::A), &dns),
+        lookup_fake(&second, make_query("c.test.", RecordType::A), &dns)
+    );
+    assert_ne!(b, c);
+    drop(first);
+    drop(second);
+    let restarted = Resolver::new(cfg.clone()).unwrap();
+    assert_eq!(
+        a,
+        lookup_fake(&restarted, make_query("one.test.", RecordType::A), &dns).await
+    );
+    assert_eq!(restarted.reverse(b).unwrap().as_deref(), Some("b.test"));
+    let nodata = restarted
+        .exchange(&make_query("one.test.", RecordType::HTTPS), "Rule", &dns)
+        .await
+        .unwrap();
+    assert!(Message::from_vec(&nodata).unwrap().answers().is_empty());
+    assert!(dns.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        restarted
+            .lookup("one.test", None, "Rule", 1, &dns)
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))]
+    );
+    for name in ["d.test.", "e.test."] {
+        lookup_fake(&restarted, make_query(name, RecordType::A), &dns).await;
+    }
+    assert!(
+        restarted
+            .exchange(&make_query("exhausted.test.", RecordType::A), "Rule", &dns)
+            .await
+            .is_err()
+    );
+    assert_eq!(restarted.reverse(a).unwrap().as_deref(), Some("one.test"));
+    drop(restarted);
+    cfg.servers[1].inet4_range = Some("198.18.0.8/29".parse().unwrap());
+    assert!(Resolver::new(cfg).is_err());
+    assert!(!cache.exists());
+    std::fs::remove_file(sidecar).unwrap();
+}
+
+#[tokio::test]
+async fn logical_inversion_and_regex_route_to_explicit_system_dns() {
+    let r = resolver(
+        json!({"servers":[{"type":"udp","tag":"public","server":"127.0.0.1"},{"type":"local","tag":"system"}],"strategy":"ipv4_only","rules":[{"type":"logical","mode":"and","rules":[{"domain_regex":"^local.*$"},{"domain":"local-excluded","invert":true}],"server":"system"}]}),
+    );
+    let d = Egress::default();
+    let addresses = r.lookup("localhost", None, "Rule", 1, &d).await.unwrap();
+    assert!(addresses.iter().all(|ip| ip.is_loopback()));
+    assert!(d.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        r.lookup("local-excluded", None, "Rule", 1, &d)
+            .await
+            .unwrap()[0],
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))
+    );
+    let mut invalid:DnsConfig=serde_json::from_value(json!({"servers":[{"type":"local","tag":"sys"}],"rules":[{"domain_regex":"[", "server":"sys"}]})).unwrap();
+    assert_eq!(
+        invalid
+            .validate(&HashMap::new(), Path::new("."))
+            .unwrap_err()
+            .path,
+        "$/dns/rules/0/domain_regex"
+    );
+}

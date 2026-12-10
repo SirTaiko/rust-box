@@ -1,0 +1,44 @@
+"""Build and run an independent Rust consumer of this checkout using its locked graph."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+env = {**os.environ, "CARGO_TARGET_DIR": str(root / "target"), "CARGO_INCREMENTAL": "0"}
+with tempfile.TemporaryDirectory() as work:
+    directory = Path(work)
+    (directory / "src").mkdir()
+    (directory / "Cargo.toml").write_text("""
+[workspace]
+[package]
+name = "example-network-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[dependencies]
+tokio = { version = "1", features = ["macros","rt"] }
+mvpn-core = { path = """ + json.dumps(str(root)) + """ }
+[profile.dev]
+incremental = false
+debug = 0
+""")
+    (directory / "src/main.rs").write_text("""
+use mvpn_core::{Config,Engine};
+#[tokio::main(flavor="current_thread")]
+async fn main() {
+    let c=Config::parse(r#"{"inbounds":[{"type":"socks","listen_port":0}]}"#).unwrap();
+    let engine=Engine::start(c).await.unwrap();
+    assert!(engine.listeners()[0].1.ip().is_loopback());
+    assert!(engine.listeners()[0].1.port()>0);
+    engine.shutdown().await;
+}
+""")
+    # Keep dependency versions from the core graph; let Cargo replace the root package.
+    shutil.copyfile(root / "Cargo.lock", directory / "Cargo.lock")
+    subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], cwd=work, env=env,
+                   stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["cargo", "run", "--offline", "--locked", "--quiet"], cwd=work, env=env, check=True)
+    print("Independent path dependency: listener ready and shutdown passed")
