@@ -1,8 +1,11 @@
+mod command;
 mod egress;
 mod lease;
-mod redirect;
+pub(super) mod redirect;
+mod resolved;
 use super::*;
 use std::{
+    collections::BTreeSet,
     fs,
     os::linux::net::SocketAddrExt,
     os::unix::{
@@ -10,6 +13,7 @@ use std::{
         net::{SocketAddr as UnixAddr, UnixListener},
     },
     process::Command,
+    sync::Arc,
 };
 
 const IP: &str = "/usr/sbin/ip";
@@ -21,7 +25,13 @@ fn cmd(program: &str, args: &[&str]) -> io::Result<std::process::Output> {
     Command::new(program).args(args).env("LC_ALL", "C").output()
 }
 fn run(program: &str, args: &[&str]) -> io::Result<()> {
-    let output = cmd(program, args)?;
+    let output = if program == IP {
+        let mut command = Command::new(IP);
+        command::with_net_admin(&mut command);
+        command.args(args).output()?
+    } else {
+        cmd(program, args)?
+    };
     if output.status.success() {
         Ok(())
     } else {
@@ -101,8 +111,19 @@ fn resolved_in_namespace() -> io::Result<()> {
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| invalid("systemd-resolved unavailable in this namespace"))?;
     let own = fs::metadata("/proc/self/ns/net")?;
-    let owner = fs::metadata(format!("/proc/{pid}/ns/net"))?;
-    if own.ino() != owner.ino() || own.dev() != owner.dev() {
+    let matches = match fs::metadata(format!("/proc/{pid}/ns/net")) {
+        Ok(owner) => own.ino() == owner.ino() && own.dev() == owner.dev(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+            ) =>
+        {
+            resolved::same_namespace(pid)?
+        }
+        Err(e) => return Err(e),
+    };
+    if !matches {
         return Err(invalid(
             "systemd-resolved belongs to a different network namespace",
         ));
@@ -233,20 +254,31 @@ pub(super) fn physical_dns(index: u32, question: &str) -> io::Result<Vec<(u32, I
 }
 
 pub(crate) struct Routes {
-    pub(super) redirect: Option<redirect::Redirect>,
+    pub(crate) redirect: Option<Arc<redirect::Redirect>>,
     worker: Option<lease::Lease>,
-    undo: Vec<Vec<String>>,
+    prefixes: BTreeSet<IpNet>,
+    name: String,
+    table: String,
     dns_link: Option<String>,
     _lease: UnixListener,
 }
 impl Routes {
-    fn add(&mut self, mut args: Vec<String>) -> io::Result<()> {
-        let refs: Vec<_> = args.iter().map(String::as_str).collect();
-        run(IP, &refs)?;
-        // Both route and rule commands use the same exact selector for deletion.
-        args[2] = "del".into();
-        self.undo.push(args);
-        Ok(())
+    fn route(&self, add: bool, prefix: IpNet) -> io::Result<()> {
+        let family = if prefix.addr().is_ipv4() { "-4" } else { "-6" };
+        let operation = if add { "add" } else { "del" };
+        run(
+            IP,
+            &[
+                family,
+                "route",
+                operation,
+                &prefix.to_string(),
+                "dev",
+                &self.name,
+                "table",
+                &self.table,
+            ],
+        )
     }
     pub fn install(cfg: &Inbound, device: &tun_rs::AsyncDevice) -> io::Result<Self> {
         let idx = device.if_index()?;
@@ -259,7 +291,9 @@ impl Routes {
         let mut owner = Self {
             redirect: None,
             worker,
-            undo: Vec::new(),
+            prefixes: BTreeSet::new(),
+            name,
+            table,
             dns_link: None,
             _lease: lease,
         };
@@ -281,7 +315,7 @@ impl Routes {
                 r["priority"]
                     .as_u64()
                     .is_some_and(|p| (first..=first + 2).contains(&p))
-                    || r["table"].as_str() == Some(&table)
+                    || r["table"].as_str() == Some(&owner.table)
                     || r["table"].as_u64() == Some(u64::from(cfg.iproute2_table_index))
             }) {
                 return Err(io::Error::new(
@@ -289,7 +323,7 @@ impl Routes {
                     "TUN policy rule or table in use",
                 ));
             }
-            let existing = cmd(IP, &["-j", family, "route", "show", "table", &table])?;
+            let existing = cmd(IP, &["-j", family, "route", "show", "table", &owner.table])?;
             if !existing.status.success()
                 && !String::from_utf8_lossy(&existing.stderr).contains("FIB table does not exist")
             {
@@ -314,22 +348,9 @@ impl Routes {
                 continue;
             }
             // One route per captured prefix. All routes have our unique device and dedicated table.
-            for net in prefixes.iter().filter(|n| n.addr().is_ipv4() == v4) {
-                owner.add(
-                    [
-                        family,
-                        "route",
-                        "add",
-                        &net.to_string(),
-                        "dev",
-                        &name,
-                        "table",
-                        &table,
-                    ]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-                )?;
+            for &net in prefixes.iter().filter(|n| n.addr().is_ipv4() == v4) {
+                owner.route(true, net)?;
+                owner.prefixes.insert(net);
             }
             // Preserve explicit local/connected routes in the normal full-tunnel case.
             if cfg.route_address.is_empty() {
@@ -339,19 +360,24 @@ impl Routes {
                     .unwrap()
                     .request(&format!("rule {family} {first} {mark} main"))?;
             }
-            owner
-                .worker
-                .as_mut()
-                .unwrap()
-                .request(&format!("rule {family} {} {mark} {table}", first + 1))?;
+            owner.worker.as_mut().unwrap().request(&format!(
+                "rule {family} {} {mark} {}",
+                first + 1,
+                owner.table
+            ))?;
         }
         if cfg.auto_redirect {
-            owner.redirect = Some(redirect::Redirect::install(
-                owner.worker.as_mut().unwrap(),
+            let redirect = Arc::new(redirect::Redirect::open(cfg)?);
+            redirect.enable(
+                owner
+                    .worker
+                    .as_mut()
+                    .expect("automatic routing has a policy lease"),
                 cfg,
-                &name,
+                &owner.name,
                 idx,
-            )?);
+            )?;
+            owner.redirect = Some(redirect);
         }
         if cfg.dns_mode != "disabled" {
             resolved_in_namespace()?;
@@ -366,6 +392,87 @@ impl Routes {
         }
         Ok(owner)
     }
+    pub fn update(
+        &mut self,
+        old: &Inbound,
+        next: &Inbound,
+        device: &tun_rs::AsyncDevice,
+    ) -> io::Result<()> {
+        if !next.auto_route
+            || (old.route_exclude_address == next.route_exclude_address
+                && old.auto_redirect == next.auto_redirect)
+        {
+            return Ok(());
+        }
+        let index = device.if_index()?;
+        let next_prefixes: BTreeSet<_> = captured_prefixes(next)?.into_iter().collect();
+        let redirect = match (&self.redirect, next.auto_redirect) {
+            (None, true) => Some(Arc::new(redirect::Redirect::open(next)?)),
+            _ => self.redirect.clone(),
+        };
+        let plan: Vec<_> = next_prefixes
+            .difference(&self.prefixes)
+            .map(|&prefix| (true, prefix))
+            .chain(
+                self.prefixes
+                    .difference(&next_prefixes)
+                    .map(|&prefix| (false, prefix)),
+            )
+            .collect();
+        let mut applied = 0;
+        let attempt = (|| {
+            // Install replacement prefixes before withdrawing replaced ones.
+            for &(add, prefix) in &plan {
+                self.route_change(add, prefix)?;
+                applied += 1;
+            }
+            if old.auto_redirect != next.auto_redirect {
+                let lease = self
+                    .worker
+                    .as_mut()
+                    .expect("automatic routing has a policy lease");
+                match (self.redirect.is_some(), next.auto_redirect) {
+                    (false, true) => redirect
+                        .as_ref()
+                        .unwrap()
+                        .enable(lease, next, &self.name, index)?,
+                    (true, enable) => {
+                        let op = if enable { "create" } else { "delete" };
+                        lease.request(&format!("redirect rustbox_tun_{index} {op}"))?;
+                    }
+                    (false, false) => unreachable!("previous redirect configuration owns a table"),
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = attempt {
+            let mut rollback_error = None;
+            for &(add, prefix) in plan[..applied].iter().rev() {
+                if let Err(undo_error) = self.route_change(!add, prefix) {
+                    rollback_error = Some(undo_error);
+                }
+            }
+            return Err(rollback_error.map_or(error, |undo_error| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("failed to restore Linux TUN routes: {undo_error}"),
+                )
+            }));
+        }
+        // Keep the accepted streams and the original redirect ports alive while
+        // a transition drains existing conntrack associations.
+        self.redirect = redirect;
+        Ok(())
+    }
+    fn route_change(&mut self, add: bool, prefix: IpNet) -> io::Result<()> {
+        self.route(add, prefix)?;
+        if add {
+            self.prefixes.insert(prefix);
+        } else {
+            self.prefixes.remove(&prefix);
+        }
+        Ok(())
+    }
 }
 impl Drop for Routes {
     fn drop(&mut self) {
@@ -375,9 +482,8 @@ impl Drop for Routes {
             let _ = run(RESOLVE, &["revert", link]);
         }
         drop(self.worker.take());
-        for args in self.undo.iter().rev() {
-            let refs: Vec<_> = args.iter().map(String::as_str).collect();
-            if run(IP, &refs).is_err() {
+        for &prefix in self.prefixes.iter().rev() {
+            if self.route(false, prefix).is_err() {
                 tracing::warn!("failed to remove owned Linux TUN policy");
             }
         }

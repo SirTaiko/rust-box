@@ -61,13 +61,38 @@ impl Context {
         self.snapshot.egress.tcp(&peers, out.tcp_options).await
     }
     pub async fn lookup(&self, name: &str, server: Option<&str>) -> io::Result<Vec<IpAddr>> {
+        self.lookup_with_strategy(name, server, None).await
+    }
+
+    pub async fn lookup_with_strategy(
+        &self,
+        name: &str,
+        server: Option<&str>,
+        strategy: Option<&str>,
+    ) -> io::Result<Vec<IpAddr>> {
         if let Ok(ip) = name.parse() {
             return Ok(vec![ip]);
         }
         if let Some(resolver) = &self.snapshot.resolver {
-            return resolver
-                .lookup(name, server, self.mode, self.epoch, self)
-                .await;
+            return match strategy {
+                None => {
+                    resolver
+                        .lookup(name, server, self.mode, self.epoch, self)
+                        .await
+                }
+                Some(strategy) => {
+                    resolver
+                        .lookup_with_strategy(
+                            name,
+                            server,
+                            self.mode,
+                            self.epoch,
+                            Some(strategy),
+                            self,
+                        )
+                        .await
+                }
+            };
         }
         if server.is_some() {
             return Err(invalid("unknown DNS server"));

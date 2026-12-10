@@ -208,20 +208,10 @@ impl Egress {
     }
 }
 pub(crate) type Routes = os::Routes;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::redirect::Redirect;
 #[cfg(windows)]
-pub(crate) use windows::{TcpIngress, rename_interface};
-pub(super) async fn redirect(
-    routes: Option<&Routes>,
-    owner: &std::sync::Arc<crate::engine::Shared>,
-    tag: &str,
-) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if let Some(r) = routes.and_then(|r| r.redirect.as_ref()) {
-        return r.run(owner, tag).await;
-    }
-    let _ = (routes, owner, tag);
-    std::future::pending().await
-}
+pub(crate) use windows::{TcpIngress, flush_dns_cache, rename_interface};
 
 pub(super) fn captured_prefixes(inbound: &Inbound) -> io::Result<Vec<IpNet>> {
     let v4 = inbound.address.iter().any(|a| a.addr().is_ipv4());
@@ -263,6 +253,18 @@ mod os {
     use super::*;
     pub(crate) struct Routes;
     impl Routes {
+        pub fn update(
+            &mut self,
+            _: &Inbound,
+            _: &Inbound,
+            _: &tun_rs::AsyncDevice,
+        ) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "automatic TUN routing not supported on this OS",
+            ))
+        }
+
         pub fn install(_: &Inbound, _: &tun_rs::AsyncDevice) -> io::Result<Self> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,

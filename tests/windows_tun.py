@@ -333,7 +333,7 @@ def test(native, reference, mode=None, stack=None, named=False, control=0, dual=
                             policy.exchange("2001:db8:23::2", kind)
                 if mode in ("hijack", "strict"):
                     actual = powershell(f"(Get-NetRoute -InterfaceIndex {index} -DestinationPrefix '{DEST}/32').NextHop")
-                    assert actual == "0.0.0.0"
+                    assert actual == "192.0.2.2"
                     assert not powershell(f"(Get-NetRoute -InterfaceIndex {index} -DestinationPrefix '198.51.100.41/32' -ErrorAction SilentlyContinue).NextHop")
                 else:
                     powershell(f"New-NetRoute -PolicyStore ActiveStore -DestinationPrefix '{DEST}/32' "

@@ -20,7 +20,7 @@ edition = "2024"
 publish = false
 [dependencies]
 tokio = { version = "1", features = ["macros","rt"] }
-mvpn-core = { path = """ + json.dumps(str(root)) + """ }
+mvpn-core = { path = """ + json.dumps(str(root)) + """, default-features = false }
 [patch.crates-io]
 shaped-rustls = { path = """ + json.dumps(str(root / "vendor/shaped-rustls")) + """ }
 [profile.dev]
@@ -28,11 +28,12 @@ incremental = false
 debug = 0
 """)
     (directory / "src/main.rs").write_text("""
-use mvpn_core::{Config,Engine};
+use mvpn_core::{Config,Control,Engine,Mode};
 #[tokio::main(flavor="current_thread")]
 async fn main() {
     let c=Config::parse(r#"{"inbounds":[{"type":"socks","listen_port":0}]}"#).unwrap();
-    let engine=Engine::start(c).await.unwrap();
+    let engine=Engine::start_controlled(c,Control { mode: Some(Mode::Direct), ..Default::default() }).await.unwrap();
+    assert_eq!(engine.status().mode,Mode::Direct);
     assert!(engine.listeners()[0].1.ip().is_loopback());
     assert!(engine.listeners()[0].1.port()>0);
     engine.shutdown().await;
@@ -43,6 +44,7 @@ async fn main() {
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--offline", "--format-version=1"], cwd=work, env=env,
     ))
+    assert not any(p["name"].startswith("tonic") for p in metadata["packages"])
     [tls] = [p for p in metadata["packages"] if p["name"] == "shaped-rustls"]
     assert Path(tls["manifest_path"]).resolve() == root / "vendor/shaped-rustls/Cargo.toml"
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}

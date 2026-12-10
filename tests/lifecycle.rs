@@ -210,3 +210,98 @@ fn check_rejects_special_and_oversized_dns_ca_files() {
         "$/dns/servers/0/tls/certificate_path"
     );
 }
+
+#[tokio::test]
+async fn atomic_controls_and_traffic_after_close() {
+    use mvpn_core::{Control, RouteTraffic};
+
+    timeout(Duration::from_secs(8), async {
+        let id = "11111111-2222-4333-8444-555555555555";
+        let server_config = json!({
+            "inbounds":[{"type":"vless","tag":"wire","listen":"127.0.0.1","listen_port":0,
+                "users":[{"uuid":id}]}]
+        });
+        let parse = |value: &serde_json::Value| Config::parse(&value.to_string()).unwrap();
+        let server = Engine::start(parse(&server_config)).await.unwrap();
+        let (tag, addr) = &server.listeners()[0];
+        assert_eq!(tag, "wire");
+        let desktop = json!({
+            "inbounds":[{"type":"socks","tag":"local","listen":"127.0.0.1","listen_port":0}],
+            "outbounds":[
+                {"type":"direct","tag":"direct"},
+                {"type":"vless","tag":"remote","server":"127.0.0.1","server_port":addr.port(),
+                    "uuid":id,"network":"tcp"},
+                {"type":"urltest","tag":"auto","outbounds":["remote"],"url":"http://127.0.0.1:1"},
+                {"type":"selector","tag":"vpn","outbounds":["direct","auto"],
+                    "interrupt_exist_connections":true}],
+            "route":{"rules":[{"clash_mode":"Direct","outbound":"direct"}],"final":"vpn"}
+        });
+        let control = |mode, member: &str| Control {
+            mode: Some(mode),
+            selectors: [("vpn".into(), member.into())].into(),
+            ..Default::default()
+        };
+        let core = Engine::start_controlled(parse(&desktop), control(Mode::Direct, "direct"))
+            .await
+            .unwrap();
+        let proxy = core.listeners()[0].1;
+        let target = echo().await;
+        assert_eq!(core.status().mode, Mode::Direct);
+        let mut direct = connect(proxy, target).await.unwrap();
+        roundtrip(&mut direct).await;
+
+        assert!(
+            core.apply_controlled(parse(&desktop), Some(1), control(Mode::Rule, "missing"))
+                .await
+                .is_err()
+        );
+        assert_eq!(core.status().mode, Mode::Direct);
+        assert_eq!(core.status().revision, 1);
+        assert_eq!(
+            core.apply_controlled(parse(&desktop), Some(1), control(Mode::Rule, "auto"))
+                .await
+                .unwrap(),
+            Apply::Applied(2)
+        );
+        assert_eq!(core.status().mode, Mode::Rule);
+        let groups = core.groups();
+        assert_eq!(
+            groups
+                .iter()
+                .find(|g| g.tag == "vpn")
+                .unwrap()
+                .selected
+                .as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            groups
+                .iter()
+                .find(|g| g.tag == "auto")
+                .unwrap()
+                .selected
+                .as_deref(),
+            Some("remote")
+        );
+        let mut relayed = connect(proxy, target).await.unwrap();
+        roundtrip(&mut relayed).await;
+        let mut status = core.subscribe();
+        drop(direct);
+        drop(relayed);
+        status.wait_for(|s| s.connections == 0).await.unwrap();
+        assert_eq!(
+            core.route_traffic(),
+            RouteTraffic {
+                direct_upload: 5,
+                direct_download: 5,
+                proxy_upload: 5,
+                proxy_download: 5,
+            }
+        );
+        assert_eq!(core.transferred_bytes(), (10, 10));
+        core.shutdown().await;
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}

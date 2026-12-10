@@ -539,6 +539,8 @@ pub(crate) struct Resolver {
     config: DnsConfig,
     fake: Option<Arc<fakeip::FakeIp>>,
     cache: Mutex<cache::WireCache>,
+    #[cfg(windows)]
+    physical_transports: transport::PhysicalTransports,
 }
 impl Resolver {
     pub(crate) fn new(config: DnsConfig) -> io::Result<Self> {
@@ -552,6 +554,8 @@ impl Resolver {
             config,
             fake,
             cache: Mutex::default(),
+            #[cfg(windows)]
+            physical_transports: transport::PhysicalTransports::default(),
         })
     }
     pub(crate) async fn reverse(&self, ip: IpAddr) -> io::Result<Option<String>> {

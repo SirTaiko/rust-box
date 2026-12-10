@@ -126,6 +126,25 @@ impl Group {
             })
             .ok_or_else(|| invalid("no compatible URL test member"))
     }
+    pub fn observation(
+        &self,
+        snap: &Snapshot,
+        out: &Outbound,
+    ) -> (Option<String>, Option<String>, HashMap<String, Duration>) {
+        let state = self.state.lock().unwrap();
+        let fallback = |network| {
+            out.outbounds
+                .iter()
+                .find(|tag| eligible(snap, tag, network))
+                .cloned()
+        };
+        (
+            state.tcp.clone().or_else(|| fallback("tcp")),
+            state.udp.clone().or_else(|| fallback("udp")),
+            state.latest.clone(),
+        )
+    }
+
     pub fn history(&self) -> HashMap<String, Duration> {
         self.state.lock().unwrap().latest.clone()
     }

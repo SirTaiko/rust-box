@@ -39,8 +39,15 @@ $v6" ;;
             script="$script$line
 "
         done
-        if printf '%s' "$script" | /usr/sbin/nft -f -; then
+        if [ -z "$table" ] && printf '%s' "$script" | /usr/sbin/nft -f -; then
             table="$fam"
+            printf 'ok\n'
+        else
+            printf 'error\n'
+        fi ;;
+      redirect)
+        case "$priority" in create|delete) ;; *) exit 2;; esac
+        if [ "$fam" = "$table" ] && /usr/sbin/nft "$priority" element inet "$table" redirect_protocols '{ tcp }'; then
             printf 'ok\n'
         else
             printf 'error\n'

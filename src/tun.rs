@@ -5,7 +5,15 @@ mod ip;
 use futures_util::{SinkExt, StreamExt};
 use ipnet::IpNet;
 use netstack_smoltcp::{Runner, Stack, StackBuilder, TcpListener};
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
+};
 use tokio::{sync::mpsc, task::JoinSet};
 use tun_rs::AsyncDevice;
 
@@ -20,14 +28,125 @@ use crate::{
 };
 
 pub(crate) struct Prepared {
-    _routes: Option<crate::platform::Routes>,
-    device: AsyncDevice,
+    control: Arc<Control>,
     stack: Stack,
     runner: Option<Runner>,
     tcp: Option<TcpListener>,
     system: Option<crate::system_stack::System>,
-    mtu: usize,
     addresses: Vec<IpNet>,
+}
+
+// The data-plane task owns this handle. The Engine keeps a weak reference so TUN
+// state and privileged routing resources are released as soon as the task ends.
+pub(crate) struct Control {
+    routes: Mutex<Option<crate::platform::Routes>>,
+    device: AsyncDevice,
+    mtu: AtomicU16,
+    external: bool,
+    #[cfg(target_os = "linux")]
+    redirect: tokio::sync::watch::Sender<Option<Arc<crate::platform::Redirect>>>,
+}
+
+impl Control {
+    pub fn can_update(&self, before: &Inbound, after: &Inbound) -> bool {
+        if self.external || before.kind != "tun" {
+            return false;
+        }
+        #[cfg(windows)]
+        if before.auto_route
+            && before.address.iter().any(|net| net.addr().is_ipv4())
+            && crate::system_stack::control_peer(&before.address, false).is_none()
+            && !before
+                .route_exclude_address
+                .iter()
+                .filter(|net| net.addr().is_ipv4())
+                .eq(after
+                    .route_exclude_address
+                    .iter()
+                    .filter(|net| net.addr().is_ipv4()))
+        {
+            // An on-link fallback can synthesize broadcast routes that collide
+            // with replacement prefixes. Its IPv4 exclusions require a restart.
+            return false;
+        }
+        let mut unchanged = after.clone();
+        unchanged.mtu = before.mtu;
+        unchanged
+            .route_exclude_address
+            .clone_from(&before.route_exclude_address);
+        #[cfg(target_os = "linux")]
+        {
+            unchanged.auto_redirect = before.auto_redirect;
+        }
+        unchanged == *before
+    }
+
+    fn mtu(&self) -> usize {
+        self.mtu.load(Ordering::Acquire).into()
+    }
+
+    pub fn update(&self, before: &Inbound, after: &Inbound) -> io::Result<()> {
+        let mut routes = self.routes.lock().unwrap();
+        let change_mtu = before.mtu != after.mtu;
+        let set_mtu = |mtu| -> io::Result<()> {
+            self.device.set_mtu(mtu)?;
+            #[cfg(windows)]
+            if before.address.iter().any(|net| net.addr().is_ipv6()) {
+                self.device.set_mtu_v6(mtu)?;
+            }
+            Ok(())
+        };
+        let apply = || -> io::Result<()> {
+            if change_mtu {
+                set_mtu(after.mtu)?;
+                self.mtu.store(after.mtu, Ordering::Release);
+            }
+            Ok(())
+        };
+        let result = apply().and_then(|()| {
+            if let Some(routes) = routes.as_mut()
+                && (before.auto_redirect != after.auto_redirect
+                    || before.route_exclude_address != after.route_exclude_address)
+            {
+                routes.update(before, after, &self.device)?;
+                #[cfg(target_os = "linux")]
+                self.redirect.send_replace(routes.redirect.clone());
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            if change_mtu {
+                set_mtu(before.mtu).map_err(|restore| {
+                    io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!("TUN update failed ({error}); MTU rollback failed ({restore})"),
+                    )
+                })?;
+                self.mtu.store(before.mtu, Ordering::Release);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_redirect(&self, owner: &Arc<Shared>, tag: &str) -> io::Result<()> {
+        // Once bound, keep the accept sockets for connections tracked by the old
+        // redirect policy. A later re-enable uses those same sockets.
+        let mut receiver = self.redirect.subscribe();
+        let redirect = receiver
+            .wait_for(Option::is_some)
+            .await
+            .map_err(io::Error::other)?
+            .clone()
+            .expect("redirect published");
+        redirect.run(owner, tag).await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn run_redirect(&self, _: &Arc<Shared>, _: &str) -> io::Result<()> {
+        std::future::pending().await
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -119,6 +238,7 @@ impl Prepared {
             .tcp_send_buffer_size(65536)
             .mtu(mtu)
             .build()?;
+        let external = supplied.is_some();
         let device = if let Some(device) = supplied {
             if device.mtu()? != cfg.mtu
                 || (!cfg.interface_name.is_empty() && device.name()? != cfg.interface_name)
@@ -171,22 +291,33 @@ impl Prepared {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        let redirect =
+            tokio::sync::watch::channel(routes.as_ref().and_then(|r| r.redirect.clone())).0;
         Ok(Self {
-            _routes: routes,
-            device,
+            control: Arc::new(Control {
+                routes: Mutex::new(routes),
+                device,
+                mtu: AtomicU16::new(cfg.mtu),
+                external,
+                #[cfg(target_os = "linux")]
+                redirect,
+            }),
             stack,
             runner,
             tcp,
             system,
-            mtu,
             addresses: cfg.address.clone(),
         })
     }
+    pub fn control(&self) -> &Arc<Control> {
+        &self.control
+    }
     pub fn index(&self) -> io::Result<u32> {
-        self.device.if_index()
+        self.control.device.if_index()
     }
     pub fn name(&self) -> io::Result<String> {
-        self.device.name()
+        self.control.device.name()
     }
     pub async fn run(self, owner: &Arc<Shared>, tag: &str) -> io::Result<()> {
         let (mut packets, mut out) = self.stack.split();
@@ -214,15 +345,15 @@ impl Prepared {
             sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let n = tokio::select! {
-                    n=self.device.recv(&mut buf)=>n?,
+                    n=self.control.device.recv(&mut buf)=>n?,
                     Some((quote,mtu))=ptb_rx.recv()=>{
-                        if let Some(reply)=controls.error(&quote,Some(mtu),Instant::now()){self.device.send(&reply).await?;}
+                        if let Some(reply)=controls.error(&quote,Some(mtu),Instant::now()){self.control.device.send(&reply).await?;}
                         continue;
                     }
                     _=sweep.tick()=>{
                         let now=Instant::now();
                         for quote in assembler.expire(now){
-                            if let Some(reply)=controls.error(&quote,None,now){self.device.send(&reply).await?;}
+                            if let Some(reply)=controls.error(&quote,None,now){self.control.device.send(&reply).await?;}
                         }
                         continue;
                     }
@@ -230,13 +361,14 @@ impl Prepared {
                 if n == 0 {
                     continue;
                 }
+                let mtu = self.control.mtu();
                 let mut packet = &mut buf[..n];
                 if let Some(system) = &self.system {
-                    system.receive(n, self.mtu);
+                    system.receive(n, mtu);
                 }
                 // Keep the normal TCP path allocation-free and retain its existing
                 // option/checksum validation. Other traffic needs L3 control processing.
-                let plain_tcp = n <= self.mtu
+                let plain_tcp = n <= mtu
                     && (n >= 20
                         && packet[0] >> 4 == 4
                         && packet[9] == 6
@@ -249,9 +381,9 @@ impl Prepared {
                     };
                     if !ip::unicast(meta.src) || !ip::unicast(meta.dst) || self.addresses.iter().any(|a|matches!(a,IpNet::V4(net) if net.prefix_len()<=30 && (std::net::IpAddr::V4(net.broadcast())==meta.src || std::net::IpAddr::V4(net.broadcast())==meta.dst))){continue;}
                     let now = Instant::now();
-                    if n > self.mtu && (meta.df || meta.src.is_ipv6()) {
-                        if let Some(reply) = controls.error(packet, Some(self.mtu), now) {
-                            self.device.send(&reply).await?;
+                    if n > mtu && (meta.df || meta.src.is_ipv6()) {
+                        if let Some(reply) = controls.error(packet, Some(mtu), now) {
+                            self.control.device.send(&reply).await?;
                         }
                         continue;
                     }
@@ -274,11 +406,11 @@ impl Prepared {
                             // Local control traffic has no remote transport session to
                             // learn a higher IPv6 PMTU. Use its guaranteed minimum.
                             let limit = if meta.src.is_ipv6() {
-                                self.mtu.min(1280)
+                                mtu.min(1280)
                             } else {
-                                self.mtu
+                                mtu
                             };
-                            transmit(&self.device, &reply, limit, &id).await?;
+                            transmit(&self.control.device, &reply, limit, &id).await?;
                         }
                         continue;
                     }
@@ -316,7 +448,7 @@ impl Prepared {
                 if let Some(system) = &self.system {
                     match system.translate(packet) {
                         crate::system_stack::Action::Inject => {
-                            transmit(&self.device, packet, self.mtu, &id).await?;
+                            transmit(&self.control.device, packet, mtu, &id).await?;
                             system.sent();
                             continue;
                         }
@@ -335,14 +467,14 @@ impl Prepared {
                 tokio::select! {
                     packet=out.next(),if self.system.is_none()=>{
                         let Some(packet)=packet else{return Ok(())};
-                        transmit(&self.device,&packet?,self.mtu,&id).await?;
+                        transmit(&self.control.device,&packet?,self.control.mtu(),&id).await?;
                     }
                     Some((data,source,destination))=udp_replies.recv()=>{
                         let Some(b)=ip::udp_packet(source,destination,&data)else{continue};
                         let Some(meta)=ip::Ip::parse(&b,false)else{continue};
                         let identification=id.fetch_add(1,Ordering::Relaxed);
-                        let mtu=paths.lock().unwrap().sending(meta,&b,self.mtu,identification,Instant::now());
-                        send_with_id(&self.device,&b,mtu,identification).await?;
+                        let mtu=paths.lock().unwrap().sending(meta,&b,self.control.mtu(),identification,Instant::now());
+                        send_with_id(&self.control.device,&b,mtu,identification).await?;
                     }
                 }
             }
@@ -363,7 +495,7 @@ impl Prepared {
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {r=upload=>r,r=download=>r,r=runner=>r,r=crate::platform::redirect(self._routes.as_ref(),owner,tag)=>r,r=connections=>r,r=udp_flows(udp_rx,udp_output,ptb_output,owner,tag)=>r}
+        tokio::select! {r=upload=>r,r=download=>r,r=runner=>r,r=self.control.run_redirect(owner,tag)=>r,r=connections=>r,r=udp_flows(udp_rx,udp_output,ptb_output,owner,tag)=>r}
     }
 }
 

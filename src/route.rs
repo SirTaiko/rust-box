@@ -199,10 +199,7 @@ impl Rule {
         self.predicate.compile(p, inbounds, sets, 0)?;
         if self.action == "sniff" {
             if self.sniffer.is_empty() {
-                return Err(ConfigError {
-                    path: format!("{p}/sniffer"),
-                    message: "explicit supported sniffers required",
-                });
+                self.sniffer = ["tls", "http", "dns", "quic"].map(str::to_owned).into();
             }
             self.wait = crate::sniff::duration(&self.timeout).ok_or_else(|| ConfigError {
                 path: format!("{p}/timeout"),

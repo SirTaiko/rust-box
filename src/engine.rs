@@ -220,19 +220,85 @@ impl Inbound {
         )
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Mode {
+    #[default]
     Rule,
     Direct,
 }
 impl Mode {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Rule => "Rule",
             Self::Direct => "Direct",
         }
     }
 }
+
+/// Optional state to commit with a configuration or on the current revision.
+#[derive(Clone, Debug, Default)]
+pub struct Control {
+    pub mode: Option<Mode>,
+    pub selectors: HashMap<String, String>,
+    pub close_connections: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupStatus {
+    pub tag: String,
+    pub kind: &'static str,
+    pub members: Vec<String>,
+    /// Configured or currently chosen member for TCP.
+    pub selected: Option<String>,
+    pub selected_udp: Option<String>,
+    pub delays: HashMap<String, Duration>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteTraffic {
+    pub direct_upload: u64,
+    pub direct_download: u64,
+    pub proxy_upload: u64,
+    pub proxy_download: u64,
+}
+
+fn validate_choices(cfg: &Config, choices: &HashMap<String, String>) -> io::Result<()> {
+    for (tag, member) in choices {
+        cfg.indices
+            .get(tag)
+            .map(|&i| &cfg.outbounds[i])
+            .filter(|out| out.kind == "selector" && out.outbounds.contains(member))
+            .ok_or_else(|| invalid("unknown selector or member"))?;
+    }
+    Ok(())
+}
+
+fn selected<'a>(out: &'a Outbound, choices: &'a HashMap<String, String>) -> &'a str {
+    if let Some(member) = choices.get(&out.tag).filter(|m| out.outbounds.contains(m)) {
+        member
+    } else if out.default.is_empty() {
+        &out.outbounds[0]
+    } else {
+        &out.default
+    }
+}
+
+fn effective_choices(
+    cfg: &Config,
+    previous: &HashMap<String, String>,
+    overrides: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut choices = previous.clone();
+    choices.retain(|tag, choice| {
+        cfg.indices
+            .get(tag)
+            .map(|&i| &cfg.outbounds[i])
+            .is_some_and(|o| o.kind == "selector" && o.outbounds.contains(choice))
+    });
+    choices.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+    choices
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
     pub generation: u64,
@@ -271,6 +337,54 @@ struct Live {
     connections: HashMap<u64, Active>,
 }
 impl Live {
+    fn change_controls(
+        &mut self,
+        next: &Config,
+        choices: HashMap<String, String>,
+        mode: Mode,
+        close_all: bool,
+        reload: bool,
+    ) {
+        let previous = &self.snapshot.cfg;
+        let interrupted: Vec<_> = next
+            .outbounds
+            .iter()
+            .filter(|out| {
+                out.kind == "selector"
+                    && out.interrupt_exist_connections
+                    && previous
+                        .indices
+                        .get(&out.tag)
+                        .map(|&i| &previous.outbounds[i])
+                        .is_some_and(|old| {
+                            old.kind == "selector"
+                                && selected(old, &self.choices) != selected(out, &choices)
+                        })
+            })
+            .map(|out| &out.tag)
+            .collect();
+        let dns_context_changed = reload || mode != self.mode || *self.choices != choices;
+        for flow in self.connections.values() {
+            if close_all
+                || (dns_context_changed && flow.info.outbound == "hijack-dns")
+                || interrupted.iter().any(|tag| flow.selectors.contains(tag))
+            {
+                flow.cancel.cancel();
+            }
+        }
+        #[cfg(windows)]
+        if (mode != self.mode || next.dns != previous.dns)
+            && next
+                .inbounds
+                .iter()
+                .any(|i| i.kind == "tun" && i.dns_mode != "disabled")
+            && crate::platform::flush_dns_cache().is_err()
+        {
+            tracing::warn!("could not clear the Windows DNS resolver cache");
+        }
+        self.mode = mode;
+        self.choices = Arc::new(choices);
+    }
     fn advance_network(&mut self) {
         self.epoch += 1;
         std::mem::take(&mut self.network_changed).cancel();
@@ -343,10 +457,16 @@ pub(crate) struct Shared {
     pub stop: CancellationToken,
     pub tasks: TaskTracker,
     pub slots: Arc<Semaphore>,
-    pub totals: Arc<Counters>,
+    direct: Arc<Counters>,
+    proxied: Arc<Counters>,
 }
 impl Shared {
-    fn active(snapshot: Arc<Snapshot>, tasks: TaskTracker) -> (Arc<Self>, CancellationToken) {
+    fn active(
+        snapshot: Arc<Snapshot>,
+        tasks: TaskTracker,
+        mode: Mode,
+        choices: Arc<HashMap<String, String>>,
+    ) -> (Arc<Self>, CancellationToken) {
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let probes = CancellationToken::new();
         let live = Live {
@@ -356,9 +476,9 @@ impl Shared {
             revision: 1,
             probes: probes.clone(),
             network_changed: CancellationToken::new(),
-            choices: Arc::default(),
+            choices,
             epoch: 0,
-            mode: Mode::Rule,
+            mode,
             next: 1,
             connections: HashMap::new(),
         };
@@ -368,7 +488,8 @@ impl Shared {
             stop: CancellationToken::new(),
             tasks,
             slots: Arc::new(Semaphore::new(256)),
-            totals: Arc::default(),
+            direct: Arc::default(),
+            proxied: Arc::default(),
         });
         (shared, probes)
     }
@@ -645,6 +766,21 @@ impl Flow {
     pub fn out(&self) -> Option<&Outbound> {
         self.index.map(|i| &self.snapshot.cfg.outbounds[i])
     }
+    pub fn traffic(&self) -> &Arc<Counters> {
+        if self.out().is_some_and(|out| out.kind == "direct") {
+            &self.shared.direct
+        } else {
+            &self.shared.proxied
+        }
+    }
+    pub fn sent(&self, n: usize) {
+        self.traffic().sent(n);
+        self.bytes.sent(n);
+    }
+    pub fn received(&self, n: usize) {
+        self.traffic().received(n);
+        self.bytes.received(n);
+    }
     pub async fn open_tcp(&self) -> io::Result<Stream> {
         let dst = &self.target;
         let Some(out) = self.out() else {
@@ -684,7 +820,7 @@ impl Flow {
             }
             Err(last)
         };
-        tokio::select! { _=self.cancel.cancelled()=>Err(io::Error::other("connection cancelled")), r=timeout(DEADLINE.max(out.tcp_options.connect),dial)=>Ok(Box::new(Meter{stream:r??,totals:self.shared.totals.clone(),session:self.bytes.clone()}) as Stream) }
+        tokio::select! { _=self.cancel.cancelled()=>Err(io::Error::other("connection cancelled")), r=timeout(DEADLINE.max(out.tcp_options.connect),dial)=>Ok(Box::new(Meter{stream:r??,totals:self.traffic().clone(),session:self.bytes.clone()}) as Stream) }
     }
     pub async fn relay(&self, mut incoming: impl IoStream, mut outgoing: Stream) -> io::Result<()> {
         tokio::select! {
@@ -708,10 +844,16 @@ pub enum Apply {
     Applied(u64),
     RestartRequired,
 }
+struct TunUpdate {
+    tun: Arc<crate::tun::Control>,
+    before: Inbound,
+    after: Inbound,
+}
 pub struct Engine {
     pub(crate) shared: Arc<Shared>,
     listeners: Vec<(String, SocketAddr)>,
     tun_names: Vec<(String, String)>,
+    tuns: HashMap<String, std::sync::Weak<crate::tun::Control>>,
 }
 
 enum Listener {
@@ -720,7 +862,12 @@ enum Listener {
 }
 impl Engine {
     pub async fn start(cfg: Config) -> io::Result<Self> {
-        Self::start_inner(cfg, None).await
+        Self::start_controlled(cfg, Control::default()).await
+    }
+
+    /// Set the initial routing mode and selector overrides before admitting any traffic.
+    pub async fn start_controlled(cfg: Config, control: Control) -> io::Result<Self> {
+        Self::start_inner(cfg, None, control).await
     }
 
     /// Run with interfaces already configured by the host or a privileged helper.
@@ -729,6 +876,14 @@ impl Engine {
     pub async fn start_with_tun(
         cfg: Config,
         devices: HashMap<String, tun_rs::AsyncDevice>,
+    ) -> io::Result<Self> {
+        Self::start_with_tun_controlled(cfg, devices, Control::default()).await
+    }
+
+    pub async fn start_with_tun_controlled(
+        cfg: Config,
+        devices: HashMap<String, tun_rs::AsyncDevice>,
+        control: Control,
     ) -> io::Result<Self> {
         let tuns: Vec<_> = cfg.inbounds.iter().filter(|i| i.kind == "tun").collect();
         if devices.len() != tuns.len() || tuns.iter().any(|i| !devices.contains_key(&i.tag)) {
@@ -744,12 +899,17 @@ impl Engine {
                 "the external TUN owner manages routes and interface DNS",
             ));
         }
-        Self::start_inner(cfg, Some(devices)).await
+        Self::start_inner(cfg, Some(devices), control).await
     }
     async fn start_inner(
         cfg: Config,
         mut devices: Option<HashMap<String, tun_rs::AsyncDevice>>,
+        control: Control,
     ) -> io::Result<Self> {
+        validate_choices(&cfg, &control.selectors)?;
+        let mode = control.mode.unwrap_or_default();
+        let choices = Arc::new(control.selectors);
+        let mut tun_controls = HashMap::new();
         let mut egress = if cfg.route.auto_detect_interface {
             crate::platform::Egress::detected()
         } else {
@@ -770,6 +930,7 @@ impl Engine {
                     egress = crate::platform::Egress::tun(tun.index()?);
                 }
                 tun_names.push((entry.tag.clone(), tun.name()?));
+                tun_controls.insert(entry.tag.clone(), Arc::downgrade(tun.control()));
                 tuns.push((entry.tag.clone(), tun));
                 continue;
             }
@@ -787,9 +948,11 @@ impl Engine {
         }
         let tasks = TaskTracker::new();
         let snapshot = Arc::new(Snapshot::new(cfg, egress, tasks.clone())?);
-        let initial_sets = snapshot.prepare_sets(Arc::default(), "Rule", 0).await?;
+        let initial_sets = snapshot
+            .prepare_sets(choices.clone(), mode.as_str(), 0)
+            .await?;
         snapshot.sets.publish(initial_sets)?;
-        let (shared, probes) = Shared::active(snapshot.clone(), tasks);
+        let (shared, probes) = Shared::active(snapshot.clone(), tasks, mode, choices);
         for (inbound, socket) in bound {
             let owner = shared.clone();
             shared.tasks.spawn(async move {
@@ -828,6 +991,7 @@ impl Engine {
             shared,
             listeners,
             tun_names,
+            tuns: tun_controls,
         })
     }
     pub async fn lookup(
@@ -838,6 +1002,26 @@ impl Engine {
         let context = self.shared.live.lock().unwrap().context();
         tokio::select! {_=self.shared.stop.cancelled()=>Err(io::Error::other("engine stopped")),r=timeout(DEADLINE,context.lookup(name,server))=>r?}
     }
+    /// Resolve A records at the requested server, independently of the default family strategy.
+    pub async fn lookup_ipv4(
+        &self,
+        name: &str,
+        server: Option<&str>,
+    ) -> io::Result<Vec<std::net::Ipv4Addr>> {
+        let context = self.shared.live.lock().unwrap().context();
+        let addresses = tokio::select! {
+            _ = self.shared.stop.cancelled() => return Err(io::Error::other("engine stopped")),
+            r = timeout(DEADLINE, context.lookup_with_strategy(name, server, Some("ipv4_only"))) => r??,
+        };
+        Ok(addresses
+            .into_iter()
+            .filter_map(|ip| match ip {
+                std::net::IpAddr::V4(v4) => Some(v4),
+                std::net::IpAddr::V6(_) => None,
+            })
+            .collect())
+    }
+
     pub fn tun_interfaces(&self) -> &[(String, String)] {
         &self.tun_names
     }
@@ -895,55 +1079,139 @@ impl Engine {
         }
     }
     pub fn transferred_bytes(&self) -> (u64, u64) {
-        self.shared.totals.bytes()
+        let t = self.route_traffic();
+        (
+            t.direct_upload.wrapping_add(t.proxy_upload),
+            t.direct_download.wrapping_add(t.proxy_download),
+        )
     }
+
+    /// Cumulative payload bytes through final Direct and proxy outbounds, including closed flows.
+    pub fn route_traffic(&self) -> RouteTraffic {
+        let (direct_upload, direct_download) = self.shared.direct.bytes();
+        let (proxy_upload, proxy_download) = self.shared.proxied.bytes();
+        RouteTraffic {
+            direct_upload,
+            direct_download,
+            proxy_upload,
+            proxy_download,
+        }
+    }
+
+    pub fn groups(&self) -> Vec<GroupStatus> {
+        let l = self.shared.live.lock().unwrap();
+        l.snapshot
+            .cfg
+            .outbounds
+            .iter()
+            .filter_map(|out| {
+                let (kind, selected_tcp, selected_udp, delays) = match out.kind.as_str() {
+                    "selector" => {
+                        let member = selected(out, &l.choices).to_owned();
+                        (
+                            "selector",
+                            Some(member.clone()),
+                            Some(member),
+                            HashMap::new(),
+                        )
+                    }
+                    "urltest" => {
+                        let group = &l.snapshot.groups[&out.tag];
+                        let (tcp, udp, delays) = group.observation(&l.snapshot, out);
+                        ("urltest", tcp, udp, delays)
+                    }
+                    _ => return None,
+                };
+                Some(GroupStatus {
+                    tag: out.tag.clone(),
+                    kind,
+                    members: out.outbounds.clone(),
+                    selected: selected_tcp,
+                    selected_udp,
+                    delays,
+                })
+            })
+            .collect()
+    }
+
     pub fn set_mode(&self, mode: Mode) {
-        let mut l = self.shared.live.lock().unwrap();
-        if l.mode != mode {
-            l.advance_network();
-        }
-        l.mode = mode;
-        self.shared.state.send_replace(l.status());
+        let _ = self.control(Control {
+            mode: Some(mode),
+            ..Default::default()
+        });
     }
+
     pub fn select(&self, tag: &str, member: &str) -> io::Result<()> {
+        self.control(Control {
+            selectors: [(tag.to_owned(), member.to_owned())].into(),
+            ..Default::default()
+        })
+    }
+
+    /// Change routing mode and selection together, optionally closing previously admitted flows.
+    pub fn control(&self, control: Control) -> io::Result<()> {
         let mut l = self.shared.live.lock().unwrap();
-        let cfg = &l.snapshot.cfg;
-        let out = cfg
-            .indices
-            .get(tag)
-            .map(|i| &cfg.outbounds[*i])
-            .ok_or_else(|| invalid("unknown selector"))?;
-        if out.kind != "selector" || !out.outbounds.iter().any(|m| m == member) {
-            return Err(invalid("unknown selector member"));
+        if self.shared.stop.is_cancelled() {
+            return Err(io::Error::other("engine stopped"));
         }
-        let default = if out.default.is_empty() {
-            &out.outbounds[0]
-        } else {
-            &out.default
-        };
-        let interrupt =
-            out.interrupt_exist_connections && l.choices.get(tag).unwrap_or(default) != member;
-        if l.choices.get(tag).is_none_or(|s| s != member) {
+        let snapshot = l.snapshot.clone();
+        let cfg = &snapshot.cfg;
+        validate_choices(cfg, &control.selectors)?;
+        let choices = effective_choices(cfg, &l.choices, &control.selectors);
+        let mode = control.mode.unwrap_or(l.mode);
+        if mode != l.mode || *l.choices != choices {
             l.advance_network();
         }
-        Arc::make_mut(&mut l.choices).insert(tag.into(), member.into());
-        if interrupt {
-            for a in l
-                .connections
-                .values()
-                .filter(|a| a.selectors.iter().any(|s| s == tag))
-            {
-                a.cancel.cancel();
-            }
-        }
+        l.change_controls(cfg, choices, mode, control.close_connections, false);
+        self.shared.state.send_replace(l.status());
         Ok(())
+    }
+
+    fn hot_updates(&self, old: &Config, new: &Config) -> Option<Vec<TunUpdate>> {
+        if new.dns.as_ref().and_then(|d| d.fake_identity())
+            != old.dns.as_ref().and_then(|d| d.fake_identity())
+            || new.route.auto_detect_interface != old.route.auto_detect_interface
+            || new.log.timestamp != old.log.timestamp
+            || new.log.level != old.log.level
+            || new.log.disabled != old.log.disabled
+            || new.inbounds.len() != old.inbounds.len()
+        {
+            return None;
+        }
+        let mut updates = Vec::new();
+        for (before, after) in old.inbounds.iter().zip(&new.inbounds) {
+            if before == after {
+                continue;
+            }
+            let tun = self.tuns.get(&before.tag)?.upgrade()?;
+            if !tun.can_update(before, after) {
+                return None;
+            }
+            updates.push(TunUpdate {
+                tun,
+                before: before.clone(),
+                after: after.clone(),
+            });
+        }
+        Some(updates)
     }
     /// Atomically replace routing and outbound resources. A different listener needs a new engine.
     pub async fn apply(&self, cfg: Config) -> io::Result<Apply> {
         self.apply_revision(cfg, None).await
     }
     pub async fn apply_revision(&self, cfg: Config, expected: Option<u64>) -> io::Result<Apply> {
-        let (base, changed) = {
+        self.apply_controlled(cfg, expected, Control::default())
+            .await
+    }
+
+    pub async fn apply_controlled(
+        &self,
+        cfg: Config,
+        expected: Option<u64>,
+        control: Control,
+    ) -> io::Result<Apply> {
+        validate_choices(&cfg, &control.selectors)?;
+        let (base, changed, staged_choices, staged_mode) = {
             let live = self.shared.live.lock().unwrap();
             let old = &live.snapshot.cfg;
             if self.shared.stop.is_cancelled() {
@@ -952,17 +1220,15 @@ impl Engine {
             if expected.is_some_and(|r| r != live.revision) {
                 return Err(io::Error::other("stale revision"));
             }
-            if cfg.dns.as_ref().and_then(|d| d.fake_identity())
-                != old.dns.as_ref().and_then(|d| d.fake_identity())
-                || cfg.inbounds != old.inbounds
-                || cfg.route.auto_detect_interface != old.route.auto_detect_interface
-                || cfg.log.timestamp != old.log.timestamp
-                || cfg.log.level != old.log.level
-                || cfg.log.disabled != old.log.disabled
-            {
+            if self.hot_updates(old, &cfg).is_none() {
                 return Ok(Apply::RestartRequired);
             }
-            (live.context(), live.network_changed.clone())
+            (
+                live.context(),
+                live.network_changed.clone(),
+                Arc::new(effective_choices(&cfg, &live.choices, &control.selectors)),
+                control.mode.unwrap_or(live.mode),
+            )
         };
         let next = Arc::new(Snapshot::new(
             cfg,
@@ -974,7 +1240,7 @@ impl Engine {
         let stale =
             || io::Error::other("stale revision or network context during rule-set preparation");
         let pending = if next.sets.missing(&next.cfg.route.rule_set) {
-            tokio::select! {biased;_=self.shared.stop.cancelled()=>return Err(io::Error::other("engine stopped")),_=changed.cancelled()=>return Err(stale()),r=next.prepare_sets(base.choices,base.mode,base.epoch)=>r?}
+            tokio::select! {biased;_=self.shared.stop.cancelled()=>return Err(io::Error::other("engine stopped")),_=changed.cancelled()=>return Err(stale()),r=next.prepare_sets(staged_choices,staged_mode.as_str(),base.epoch)=>r?}
         } else {
             Vec::new()
         };
@@ -985,66 +1251,28 @@ impl Engine {
         if expected.is_some_and(|r| r != l.revision) {
             return Err(io::Error::other("stale revision"));
         }
-        if next.cfg.dns.as_ref().and_then(|d| d.fake_identity())
-            != l.snapshot.cfg.dns.as_ref().and_then(|d| d.fake_identity())
-            || next.cfg.inbounds != l.snapshot.cfg.inbounds
-            || next.cfg.route.auto_detect_interface != l.snapshot.cfg.route.auto_detect_interface
-            || next.cfg.log.timestamp != l.snapshot.cfg.log.timestamp
-            || next.cfg.log.level != l.snapshot.cfg.log.level
-            || next.cfg.log.disabled != l.snapshot.cfg.log.disabled
-        {
+        let Some(updates) = self.hot_updates(&l.snapshot.cfg, &next.cfg) else {
             return Ok(Apply::RestartRequired);
-        }
+        };
         if !pending.is_empty() && changed.is_cancelled() {
             return Err(stale());
         }
-        // Serialize the last validity check, cache publication and revision swap
-        // with selector/mode changes. Failed or cancelled downloads own no live files.
-        next.sets.publish(pending)?;
-        let changed: Vec<_> = next
-            .cfg
-            .outbounds
-            .iter()
-            .filter(|o| o.kind == "selector" && o.interrupt_exist_connections)
-            .filter_map(|out| {
-                let old = l
-                    .snapshot
-                    .cfg
-                    .indices
-                    .get(&out.tag)
-                    .map(|i| &l.snapshot.cfg.outbounds[*i])?;
-                if old.kind != "selector" {
-                    return None;
+        for (i, update) in updates.iter().enumerate() {
+            if let Err(e) = update.tun.update(&update.before, &update.after) {
+                self.rollback_tun(&updates[..i]);
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    self.shared.stop.cancel();
                 }
-                let effective = |o: &Outbound| {
-                    l.choices
-                        .get(&o.tag)
-                        .filter(|m| o.outbounds.contains(m))
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            if o.default.is_empty() {
-                                o.outbounds[0].clone()
-                            } else {
-                                o.default.clone()
-                            }
-                        })
-                };
-                (effective(old) != effective(out)).then(|| out.tag.clone())
-            })
-            .collect();
-        for active in l
-            .connections
-            .values()
-            .filter(|a| changed.iter().any(|tag| a.selectors.contains(tag)))
-        {
-            active.cancel.cancel();
+                return Err(e);
+            }
         }
-        Arc::make_mut(&mut l.choices).retain(|tag, choice| {
-            next.cfg
-                .indices
-                .get(tag)
-                .is_some_and(|i| next.cfg.outbounds[*i].outbounds.contains(choice))
-        });
+        if let Err(e) = next.sets.publish(pending) {
+            self.rollback_tun(&updates);
+            return Err(e);
+        }
+        let choices = effective_choices(&next.cfg, &l.choices, &control.selectors);
+        let mode = control.mode.unwrap_or(l.mode);
+        l.change_controls(&next.cfg, choices, mode, control.close_connections, true);
         l.probes.cancel();
         l.probes = CancellationToken::new();
         let probes = l.probes.clone();
@@ -1059,6 +1287,15 @@ impl Engine {
         self.shared.start_probes(&next, &probes);
         Ok(Apply::Applied(revision))
     }
+    fn rollback_tun(&self, updates: &[TunUpdate]) {
+        for update in updates.iter().rev() {
+            if update.tun.update(&update.after, &update.before).is_err() {
+                tracing::error!("failed to restore TUN policy");
+                self.shared.stop.cancel();
+            }
+        }
+    }
+
     /// Time until a TCP stream through this exact outbound can exchange caller-supplied bytes.
     pub async fn probe(
         &self,

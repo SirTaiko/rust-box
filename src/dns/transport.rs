@@ -1,4 +1,10 @@
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use hickory_proto::op::Message;
@@ -9,6 +15,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::{
     TlsConnector,
     rustls::{
@@ -20,6 +27,39 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::{DnsDial, DnsTls, Server};
 use crate::{engine::Stream, wire::invalid};
+
+/// A hint per physical resolver. A LAN change or transport failure can make
+/// the old hint wrong, so every request still has time to try both transports.
+#[derive(Default)]
+pub(super) struct PhysicalTransports(Mutex<HashMap<SocketAddr, Instant>>);
+
+impl PhysicalTransports {
+    fn prefers_tcp(&self, peer: SocketAddr, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_some_and(|&until| now < until)
+    }
+
+    fn record(&self, peer: SocketAddr, tcp: bool) {
+        let mut entries = self.0.lock().unwrap();
+        if tcp {
+            if entries.len() >= 64
+                && !entries.contains_key(&peer)
+                && let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, until)| *until)
+                    .map(|(&peer, _)| peer)
+            {
+                entries.remove(&oldest);
+            }
+            entries.insert(peer, Instant::now() + Duration::from_secs(60));
+        } else {
+            entries.remove(&peer);
+        }
+    }
+}
 
 // Keep DNS on the standard rustls ring provider; the REALITY backend has its own verifier.
 #[allow(deprecated)]
@@ -59,6 +99,7 @@ impl Server {
         dial: &impl DnsDial,
         packet: &[u8],
         tcp_fallback: bool,
+        physical_transports: Option<&PhysicalTransports>,
     ) -> io::Result<Message> {
         if self.kind == "local" {
             let request =
@@ -71,7 +112,7 @@ impl Server {
                 hickory_proto::rr::RecordType::A | hickory_proto::rr::RecordType::AAAA
             );
             return match dial.physical_servers(&q.name().to_ascii(), raw).await? {
-                Some(servers) => physical_query(packet, &servers, tcp_fallback).await,
+                Some(servers) => physical_query(packet, &servers, physical_transports).await,
                 None => local_addresses(packet).await,
             };
         }
@@ -209,12 +250,13 @@ async fn framed(mut stream: Stream, packet: &[u8]) -> io::Result<Vec<u8>> {
 async fn physical_query(
     packet: &[u8],
     servers: &[crate::platform::NameServer],
-    tcp: bool,
+    transports: Option<&PhysicalTransports>,
 ) -> io::Result<Message> {
     let request = Message::from_vec(packet).map_err(|_| invalid("invalid DNS question"))?;
     let question = request
         .query()
         .ok_or_else(|| invalid("missing DNS question"))?;
+    let id = request.id();
     let hosts = if cfg!(windows) {
         std::env::var_os("SystemRoot")
             .map(std::path::PathBuf::from)
@@ -253,27 +295,45 @@ async fn physical_query(
                 server.egress.tcp(&[peer], Default::default()).await?,
             ))
         };
-        let attempt = async {
+        let exchange = |tcp| async move {
             let data = if tcp {
                 framed(tcp_stream().await?, packet).await?
             } else {
                 server.egress.dns_datagram(peer, packet).await?
             };
-            let mut response =
+            let response =
                 Message::from_vec(&data).map_err(|_| invalid("invalid physical DNS response"))?;
-            super::check_envelope(&response, request.id(), question)?;
-            if response.truncated() && !tcp {
-                let data = framed(tcp_stream().await?, packet).await?;
-                response =
-                    Message::from_vec(&data).map_err(|_| invalid("invalid DNS TCP fallback"))?;
-                super::check_envelope(&response, request.id(), question)?;
+            super::check_envelope(&response, id, question)?;
+            Ok::<_, io::Error>(response)
+        };
+        let attempt = async {
+            if let Some(transports) = transports {
+                let now = Instant::now();
+                let first = transports.prefers_tcp(peer, now);
+                let second = !first;
+                let (response, used_tcp) =
+                    match timeout_at(now + Duration::from_secs(1), exchange(first)).await {
+                        Ok(Ok(reply)) if !reply.truncated() => (reply, first),
+                        _ => (exchange(second).await?, second),
+                    };
+                if response.truncated() {
+                    return Err(invalid("truncated physical DNS reply"));
+                }
+                transports.record(peer, used_tcp);
+                return Ok(response);
             }
-            // Local system answers follow network changes and never seed another link's cache.
-            super::cache::retime(&mut response, 0);
+            let response = exchange(false).await?;
+            if response.truncated() {
+                return exchange(true).await;
+            }
             Ok(response)
         };
-        match tokio::time::timeout(std::time::Duration::from_secs(2), attempt).await {
-            Ok(Ok(response)) => return Ok(response),
+        match timeout(Duration::from_secs(2), attempt).await {
+            Ok(Ok(mut response)) => {
+                // Local system answers follow network changes and never seed another link's cache.
+                super::cache::retime(&mut response, 0);
+                return Ok(response);
+            }
             Ok(Err(err)) => last = err,
             Err(_) => last = io::ErrorKind::TimedOut.into(),
         }
@@ -337,4 +397,78 @@ fn local_response(reply: &Message, addresses: Vec<std::net::IpAddr>) -> io::Resu
         response.add_answer(Record::from_rdata(q.name().clone(), 0, data));
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::{
+        op::Query,
+        rr::{Name, RecordType},
+    };
+    use tokio::net::{TcpListener, UdpSocket};
+
+    fn answer(packet: &[u8]) -> io::Result<Vec<u8>> {
+        let query = Message::from_vec(packet).map_err(io::Error::other)?;
+        local_response(&query, vec!["192.0.2.10".parse().unwrap()])?
+            .to_vec()
+            .map_err(io::Error::other)
+    }
+
+    #[tokio::test]
+    async fn physical_dns_reuses_fallback_and_recovers_when_tcp_stops() -> io::Result<()> {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let address = tcp.local_addr()?;
+        let udp = UdpSocket::bind(address).await?;
+        let servers = [crate::platform::NameServer {
+            address,
+            egress: Default::default(),
+        }];
+        let serve_tcp = AbortOnDropHandle::new(tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut client, _) = tcp.accept().await?;
+                let mut packet = vec![0; usize::from(client.read_u16().await?)];
+                client.read_exact(&mut packet).await?;
+                let reply = answer(&packet)?;
+                client.write_u16(reply.len() as u16).await?;
+                client.write_all(&reply).await?;
+            }
+            Ok::<_, io::Error>(())
+        }));
+        let packet = Message::new()
+            .set_id(123)
+            .add_query(Query::query(
+                Name::from_ascii("physical-transport.test.").unwrap(),
+                RecordType::A,
+            ))
+            .to_vec()
+            .unwrap();
+        let preferences = PhysicalTransports::default();
+        let mut received = [0; 512];
+
+        // UDP is readable at the server but sends no answer. TCP must still
+        // finish within the original physical resolver time budget.
+        let first = physical_query(&packet, &servers, Some(&preferences)).await?;
+        assert_eq!(first.answer_count(), 1);
+        assert_eq!(udp.try_recv_from(&mut received)?.0, packet.len());
+        assert!(preferences.prefers_tcp(address, Instant::now()));
+        let second = physical_query(&packet, &servers, Some(&preferences)).await?;
+        assert_eq!(second.answers(), first.answers());
+        assert_eq!(
+            udp.try_recv_from(&mut received).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        serve_tcp.await.map_err(io::Error::other)??;
+
+        let serve_udp = AbortOnDropHandle::new(tokio::spawn(async move {
+            let (len, from) = udp.recv_from(&mut received).await?;
+            udp.send_to(&answer(&received[..len])?, from).await?;
+            Ok::<_, io::Error>(())
+        }));
+        let restored = physical_query(&packet, &servers, Some(&preferences)).await?;
+        assert_eq!(restored.answers(), first.answers());
+        assert!(!preferences.prefers_tcp(address, Instant::now()));
+        serve_udp.await.map_err(io::Error::other)??;
+        Ok(())
+    }
 }

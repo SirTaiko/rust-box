@@ -71,11 +71,12 @@ fn admission_engine(cfg: Config) -> Engine {
     let tasks = TaskTracker::new();
     let snap =
         Arc::new(Snapshot::new(cfg, crate::platform::Egress::default(), tasks.clone()).unwrap());
-    let (shared, _) = Shared::active(snap, tasks);
+    let (shared, _) = Shared::active(snap, tasks, Mode::Rule, Arc::default());
     Engine {
         shared,
         listeners: vec![],
         tun_names: vec![],
+        tuns: HashMap::new(),
     }
 }
 async fn admit(engine: &Engine, host: &str, process: Option<Peer>) -> Flow {

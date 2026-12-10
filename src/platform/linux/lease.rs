@@ -11,10 +11,10 @@ pub(super) struct Lease {
 }
 impl Lease {
     pub fn spawn() -> io::Result<Self> {
-        let mut child = Command::new("/bin/sh")
+        let mut command = Command::new("/bin/sh");
+        super::command::with_net_admin(&mut command);
+        let mut child = command
             .args(["-c", include_str!("lease.sh")])
-            .env_clear()
-            .env("LC_ALL", "C")
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -29,15 +29,17 @@ impl Lease {
     }
     pub fn request(&mut self, operation: &str) -> io::Result<()> {
         let input = self.input.as_mut().unwrap();
-        writeln!(input, "{operation}")?;
-        input.flush()?;
+        let lost = |_| io::Error::new(io::ErrorKind::BrokenPipe, "lost Linux TUN policy helper");
+        writeln!(input, "{operation}").map_err(lost)?;
+        input.flush().map_err(lost)?;
         let mut response = String::new();
-        if self.replies.read_line(&mut response)? == 0 || response != "ok\n" {
-            return Err(io::Error::other(
+        match self.replies.read_line(&mut response).map_err(lost)? {
+            _ if response == "ok\n" => Ok(()),
+            _ if response == "error\n" => Err(io::Error::other(
                 "could not install TUN policy; see OS diagnostic",
-            ));
+            )),
+            _ => Err(lost(io::Error::other("invalid TUN helper response"))),
         }
-        Ok(())
     }
 }
 impl Drop for Lease {

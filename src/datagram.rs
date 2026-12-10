@@ -133,12 +133,12 @@ pub(crate) async fn forward(
                             }
                             return Err(error);
                         }
-                        flow.shared.totals.sent(d.len());flow.bytes.sent(d.len());
+                        flow.sent(d.len());
                     }
                     n=socket.recv(&mut buf)=>{
                         // A delayed error is not proof about a particular request.
                         if ptb.is_some() && n.as_ref().is_err_and(crate::tun::direct_mtu::too_large){continue;}
-                        let n=n?;flow.shared.totals.received(n);flow.bytes.received(n);let _=send.try_send((source.clone(),buf[..n].to_vec()));}
+                        let n=n?;flow.received(n);let _=send.try_send((source.clone(),buf[..n].to_vec()));}
                 }
             }
         }
@@ -147,8 +147,8 @@ pub(crate) async fn forward(
             loop {
                 tokio::select! {
                     _=tokio::time::sleep(UDP_IDLE)=>break,
-                    dat=recv.recv()=>{let Some(d)=dat else{break};session.send(&dst.authority(),&d)?;flow.shared.totals.sent(d.len());flow.bytes.sent(d.len());}
-                    packet=session.recv()=>{let (src,d)=packet?;flow.shared.totals.received(d.len());flow.bytes.received(d.len());let _=send.try_send((Target::parse(&src)?,d));}
+                    dat=recv.recv()=>{let Some(d)=dat else{break};session.send(&dst.authority(),&d)?;flow.sent(d.len());}
+                    packet=session.recv()=>{let (src,d)=packet?;flow.received(d.len());let _=send.try_send((Target::parse(&src)?,d));}
                 }
             }
         }
@@ -171,8 +171,7 @@ pub(crate) async fn forward(
                     } else {
                         vless::write_packet(&mut w, &d).await?;
                     }
-                    flow.shared.totals.sent(d.len());
-                    flow.bytes.sent(d.len());
+                    flow.sent(d.len());
                 }
                 Ok(())
             };
@@ -188,8 +187,7 @@ pub(crate) async fn forward(
                         Some((host, port)) => Target::new(&host, port)?,
                         None => dst.clone(),
                     };
-                    flow.shared.totals.received(bytes.len());
-                    flow.bytes.received(bytes.len());
+                    flow.received(bytes.len());
                     let _ = send.try_send((source, bytes));
                 }
             };

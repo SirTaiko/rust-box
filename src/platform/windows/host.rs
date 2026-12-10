@@ -17,6 +17,21 @@ use windows_sys::Win32::{
     },
 };
 
+// DNS API is a system import already required by tun-rs. The no-argument
+// BOOL-returning export is available on the supported Windows releases.
+#[link(name = "dnsapi")]
+unsafe extern "system" {
+    fn DnsFlushResolverCache() -> i32;
+}
+
+pub(crate) fn flush_dns_cache() -> io::Result<()> {
+    if unsafe { DnsFlushResolverCache() } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Helpers execute from the system directory and import Windows modules by
 /// their system paths, regardless of the embedding application's environment.
 pub(super) fn system_directory() -> io::Result<PathBuf> {

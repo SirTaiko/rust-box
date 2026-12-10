@@ -15,6 +15,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 description = "Embeddable network proxy engine"
 
+[features]
+default = ["cli-api"]
+cli-api = ["dep:prost", "dep:tokio-stream", "dep:tonic", "dep:tonic-build", "dep:tonic-prost"]
+
 [dependencies]
 # Require the HRR-capable backend even when built in a separate workspace.
 shaped-rustls = { version = "=0.23.4600", default-features = false, features = ["mvpn-reality-hrr"] }
@@ -58,6 +62,13 @@ xray-routing = { git = "https://github.com/aimalygin/xray-rust", rev = "3d9adae8
 xray-proxy = { git = "https://github.com/aimalygin/xray-rust", rev = "3d9adae86f922327db5b12ca03f57125a62eab63" }
 xray-transport = { git = "https://github.com/aimalygin/xray-rust", rev = "3d9adae86f922327db5b12ca03f57125a62eab63" }
 serde_path_to_error = "0.1"
+prost = { version = "0.14", optional = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+tonic = { version = "0.14", default-features = false, features = ["server", "router", "codegen"], optional = true }
+tonic-prost = { version = "0.14", optional = true }
+
+[build-dependencies]
+tonic-build = { version = "0.14", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 netlink-sys = "0.8"

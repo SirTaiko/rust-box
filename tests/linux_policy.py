@@ -3,10 +3,12 @@ Run with: sudo unshare --net --mount --propagation private python3 tests/linux_p
 """
 import argparse
 import contextlib
+import copy
 import json
 import os
 import re
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess as sp
@@ -25,7 +27,7 @@ def snapshot():
     return [json.loads(command("ip", "-j", family, "rule")) for family in ("-4", "-6")]
 
 
-def test(native, peer, stack_name):
+def test(native, peer, stack_name, file_caps):
     for ns in ("net", "mnt"):
         if os.readlink(f"/proc/self/ns/{ns}") == os.readlink(f"/proc/1/ns/{ns}"):
             raise RuntimeError(f"requires a private {ns} namespace")
@@ -40,6 +42,29 @@ def test(native, peer, stack_name):
     Path("/etc/systemd/resolved.conf").write_text("[Resolve]\nDNS=\nDomains=\nFallbackDNS=\nLLMNR=no\nMulticastDNS=no\n")
     Path("/run/dbus").mkdir()
     Path("/run/systemd").mkdir()
+    runner = []
+    if file_caps:
+        # Match the installer's mode: file capabilities on the isolated CLI,
+        # no capabilities on its caller, and explicit resolver authorization.
+        copied = Path("/run/test-rust-box")
+        shutil.copyfile(native, copied)
+        copied.chmod(0o755)
+        command("setcap", "cap_net_admin,cap_net_raw=ep", copied)
+        command("mount", "-t", "tmpfs", "tmpfs", "/etc/polkit-1")
+        rules = Path("/etc/polkit-1/rules.d")
+        rules.mkdir()
+        (rules / "01-rust-box-lab.rules").write_text("""
+polkit.addRule(function(action, subject) {
+    if (subject.user == "nobody" && [
+        "org.freedesktop.resolve1.set-dns-servers",
+        "org.freedesktop.resolve1.set-domains",
+        "org.freedesktop.resolve1.set-default-route",
+        "org.freedesktop.resolve1.revert"
+    ].indexOf(action.id) >= 0) return polkit.Result.YES;
+});
+""")
+        runner = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--ambient-caps=-all"]
+        native = copied
     command("ip", "link", "set", "lo", "up")
     with contextlib.ExitStack() as stack:
         def process(*args):
@@ -51,12 +76,15 @@ def test(native, peer, stack_name):
             return p
         process("dbus-daemon", "--system", "--nofork", "--nopidfile")
         wait_for(lambda: Path("/run/dbus/system_bus_socket").exists())
+        if file_caps:
+            process("/usr/lib/polkit-1/polkitd", "--no-debug")
         process("/usr/lib/systemd/systemd-resolved")
         def resolver_ready():
             return sp.run(["busctl", "--system", "status", "org.freedesktop.resolve1"],
                           stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
         wait_for(resolver_ready)
         work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        work.chmod(0o755)
         # Only the test's private mount namespace sees this hosts entry.
         hosts = work / "hosts"
         hosts.write_text(Path("/etc/hosts").read_text() + "\n192.0.2.78 inhosts.example.test\n")
@@ -76,6 +104,15 @@ def test(native, peer, stack_name):
         command("ip","-6","route","get","2001:db8:20::3")
         (work/"payload").write_text("protected-direct")
         process(*remote,sys.executable,"-m","http.server","19080","--bind","198.51.100.40","--directory",str(work))
+        process(*remote, sys.executable, "-c", """
+import socketserver
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(65536):
+            self.request.sendall(data)
+with socketserver.ThreadingTCPServer(("198.51.100.40", 19082), Echo) as server:
+    server.serve_forever()
+""")
         curl=["curl","--noproxy","*","-fsS","--max-time","3","http://198.51.100.40:19080/payload"]
         wait_for(lambda: sp.run(curl,capture_output=True).stdout==b"protected-direct")
         fixture={"inbounds":[{"type":"direct","tag":"queries","listen":"127.0.0.1","listen_port":19553}],
@@ -151,8 +188,33 @@ def test(native, peer, stack_name):
             assert "192.0.2.77" in command("resolvectl","-4","query","policy.example.test")
             rules=json.loads(command("nft","-j","list","table","inet","rustbox_tun_"+str(socket.if_nametoindex("managed0"))))["nftables"]
             assert any(expr.get("counter",{}).get("packets",0)>0 for r in rules for expr in r.get("rule",{}).get("expr",[]))
-        for crash in (False,True):
-            with run(native,work,"managed",config) as (proc,path):
+        @contextlib.contextmanager
+        def core(config):
+            path = work / "managed.json"
+            path.write_text(json.dumps(config))
+            log = work / "core.log"
+            with log.open("w") as stream, sp.Popen(
+                [*runner, native, "--disable-color", "run", "-c", path], stdout=stream, stderr=stream
+            ) as proc:
+                try:
+                    yield proc, path
+                except Exception:
+                    print(log.read_text(), file=sys.stderr)
+                    raise
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                    proc.wait(timeout=8)
+        core_log = work / "core.log"
+
+        def uplink(ip):
+            return json.loads(command("ip", "-j", "route", "get", ip))[0]["dev"]
+
+        def link():
+            return json.loads(command("ip", "-j", "link", "show", "managed0"))[0]
+
+        for crash in (False, True):
+            with core(config) as (proc, path):
                 wait_for(lambda:"managed0" in {n for _,n in socket.if_nameindex()} and
                          "rustbox_tun_" in command("nft","list","tables"))
                 verify()
@@ -180,6 +242,52 @@ def test(native, peer, stack_name):
                 time.sleep(.15)
                 assert socket.if_nametoindex("managed0")==index
                 verify()
+                table = f"rustbox_tun_{index}"
+                with socket.create_connection(("198.51.100.40", 19082), timeout=3) as live:
+                    def exchange(s, seq):
+                        data = bytes([seq]) * 32769
+                        s.sendall(data)
+                        chunks = bytearray()
+                        while len(chunks) < len(data):
+                            chunk = s.recv(len(data) - len(chunks))
+                            assert chunk, "existing TCP flow closed"
+                            chunks.extend(chunk)
+                        assert chunks == data
+                    exchange(live, 1)
+                    next_config = copy.deepcopy(config)
+                    next_in = next_config["inbounds"][0]
+                    next_in.update(mtu=1500, auto_redirect=False, route_exclude_address="198.51.100.98/32")
+                    path.write_text(json.dumps(next_config))
+                    proc.send_signal(signal.SIGHUP)
+                    def redirect_enabled():
+                        return "elements = { tcp }" in command(
+                            "nft", "list", "set", "inet", table, "redirect_protocols"
+                        )
+                    wait_for(lambda: link()["mtu"] == 1500 and uplink("198.51.100.98") == "underlay"
+                             and not redirect_enabled())
+                    assert uplink("198.51.100.99") == "managed0" and link()["ifindex"] == index
+                    exchange(live, 2)
+                    with socket.create_connection(("198.51.100.40", 19082), timeout=3) as in_tun:
+                        exchange(in_tun, 3)
+                        # Force the last step (nft enable) to fail after the route
+                        # delta and MTU changes, without disrupting conntrack.
+                        command("nft", "create", "element", "inet", table, "redirect_protocols", "{ tcp }")
+                        failed = core_log.read_text().count("reload failed")
+                        path.write_text(json.dumps(config))
+                        proc.send_signal(signal.SIGHUP)
+                        wait_for(lambda: core_log.read_text().count("reload failed") > failed)
+                        assert redirect_enabled()
+                        assert link()["mtu"] == 1500 and uplink("198.51.100.98") == "underlay"
+                        assert uplink("198.51.100.99") == "managed0" and link()["ifindex"] == index
+                        exchange(live, 4)
+                        command("nft", "delete", "element", "inet", table, "redirect_protocols", "{ tcp }")
+                        proc.send_signal(signal.SIGHUP)
+                        wait_for(lambda: link()["mtu"] == 1400 and uplink("198.51.100.99") == "underlay"
+                                 and redirect_enabled())
+                        assert uplink("198.51.100.98") == "managed0" and link()["ifindex"] == index
+                        exchange(live, 5)
+                        exchange(in_tun, 6)
+                verify()
                 if crash:proc.kill()
             wait_for(lambda:snapshot()==before and "rustbox_tun_" not in command("nft","list","tables"))
             wait_for(lambda:command("resolvectl","dns")==original_dns)
@@ -189,14 +297,21 @@ def test(native, peer, stack_name):
         command("ip","rule","add","pref","9100","to","192.0.2.190","lookup","main")
         conflict=snapshot()
         path=work/"conflict.json";path.write_text(json.dumps(config))
-        p=sp.run([native,"run","-c",path],capture_output=True,timeout=10)
+        p=sp.run([*runner,native,"--disable-color","run","-c",path],capture_output=True,timeout=10)
         assert p.returncode!=0 and snapshot()==conflict
         assert {n for _,n in socket.if_nameindex()}=={"lo","underlay","scope0"}
-        print("Linux policy passed: captured/excluded routes, Direct underlay, nft TCP, system DNS, reload, SIGTERM/SIGKILL and conflict rollback")
+        if file_caps:
+            p = sp.run(["unshare", "--net", *runner, native, "--disable-color", "run", "-c", path],
+                       text=True, capture_output=True, timeout=10)
+            assert p.returncode != 0 and "systemd-resolved belongs to a different network namespace" in p.stderr, p.stderr
+            assert command("resolvectl", "dns") == original_dns
+        print(f"Linux {stack_name} policy ({'file caps' if file_caps else 'root'}): managed DNS, "
+              "nft toggle, route exclusions, live MTU 1400/1500 and TCP, SIGTERM/SIGKILL and conflict rollback passed")
 
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("native",type=Path);p.add_argument("sing_box",type=Path)
     p.add_argument("--stack",choices=["smoltcp","system"],default="smoltcp")
-    a=p.parse_args();test(a.native.resolve(),a.sing_box.resolve(),a.stack)
+    p.add_argument("--file-caps",action="store_true")
+    a=p.parse_args();test(a.native.resolve(),a.sing_box.resolve(),a.stack,a.file_caps)

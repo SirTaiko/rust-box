@@ -30,19 +30,7 @@ fn listen(ip: IpAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(s.into())
 }
 impl Redirect {
-    pub(super) fn install(
-        lease: &mut Lease,
-        cfg: &Inbound,
-        name: &str,
-        index: u32,
-    ) -> io::Result<Self> {
-        // The interface name comes from the kernel; only identifiers safe in nft strings are allowed.
-        if !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
-            return Err(invalid("unsupported interface name for auto_redirect"));
-        }
+    pub(super) fn open(cfg: &Inbound) -> io::Result<Self> {
         let v4 = cfg
             .address
             .iter()
@@ -55,9 +43,29 @@ impl Redirect {
             .any(|a| a.addr().is_ipv6())
             .then(|| listen(Ipv6Addr::UNSPECIFIED.into()))
             .transpose()?;
+        Ok(Self { v4, v6 })
+    }
+    pub(super) fn enable(
+        &self,
+        lease: &mut Lease,
+        cfg: &Inbound,
+        name: &str,
+        index: u32,
+    ) -> io::Result<()> {
+        // The interface name comes from the kernel; only identifiers safe in nft strings are allowed.
+        if !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(invalid("unsupported interface name for auto_redirect"));
+        }
         let table = format!("rustbox_tun_{index}");
         let prefix = format!("inet {table}");
-        let mut script = format!("nft {table}\ncreate table {prefix}\n");
+        // Preserve the nft NAT expressions and their conntrack references
+        // while toggling which newly created flows are redirected.
+        let mut script = format!(
+            "nft {table}\ncreate table {prefix}\nadd set {prefix} redirect_protocols {{ type inet_proto; elements = {{ tcp }}; }}\n"
+        );
         for (hook, chain) in [("output", "local_out"), ("prerouting", "forward_in")] {
             script += &format!(
                 "add chain {prefix} {chain} {{ type nat hook {hook} priority dstnat; policy accept; }}\n"
@@ -86,18 +94,17 @@ impl Redirect {
             } else {
                 format!("iifname != \"{name}\" fib daddr . mark oifname \"{name}\"")
             };
-            for (family, listener) in [("ipv4", v4.as_ref()), ("ipv6", v6.as_ref())] {
+            for (family, listener) in [("ipv4", self.v4.as_ref()), ("ipv6", self.v6.as_ref())] {
                 if let Some(listener) = listener {
                     script += &format!(
-                        "{rule} meta nfproto {family} {route} meta l4proto tcp counter redirect to :{}\n",
+                        "{rule} meta nfproto {family} {route} meta l4proto tcp meta l4proto @redirect_protocols counter redirect to :{}\n",
                         listener.local_addr()?.port()
                     );
                 }
             }
         }
         script += "END";
-        lease.request(&script)?;
-        Ok(Self { v4, v6 })
+        lease.request(&script)
     }
     pub async fn run(&self, owner: &Arc<Shared>, tag: &str) -> io::Result<()> {
         async fn accept(s: Option<&TcpListener>) -> io::Result<(TcpStream, SocketAddr)> {

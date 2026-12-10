@@ -4,6 +4,7 @@ mod datagram;
 mod dns;
 mod engine;
 mod http;
+mod input;
 mod json;
 mod meter;
 mod platform;
@@ -19,7 +20,7 @@ mod urltest;
 pub mod vless;
 mod wire;
 pub use config::{Config, ConfigError, MAX_CONFIG_BYTES, SCHEMA};
-pub use engine::{Apply, ConnectionInfo, Engine, Mode, Status};
+pub use engine::{Apply, ConnectionInfo, Control, Engine, GroupStatus, Mode, RouteTraffic, Status};
 
 #[cfg(target_os = "linux")]
 pub use tun::adopt_linux_tun;

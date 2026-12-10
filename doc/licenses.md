@@ -9,6 +9,7 @@
 | rustls, tokio-rustls, webpki-roots | Проверка сертификатов для Hysteria2, DoH, DoT и HTTPS-проб | Для корневых сертификатов webpki-roots указывает CDLA-Permissive-2.0. Cargo.lock различает обычный rustls и форки. |
 | BBR | Измерение доставки, окно, pacing и три профиля | Адаптированные модули apernet/hysteria сохраняют MIT, для алгоритмов QUICHE включено BSD-уведомление. [Исходники, commit и изменения](../crates/hysteria2/src/bbr/NOTICE.md) |
 | htrio (H3 и Quinn) | HTTP/3, QUIC datagrams, управление скоростью | MIT или MIT OR Apache-2.0 в зависимости от пакета. Собственные обработчики Hysteria2 используют API этих crates. [Версии, commit и состав](hysteria2.md) |
+| Tonic и Prost | Локальный API отдельного CLI | MIT и Apache-2.0. Rust-обработчики и минимальные типы сообщений написаны в репозитории. GPL-схема sing-box и сгенерированный из неё код отсутствуют. |
 | netstack-smoltcp, smoltcp, tun-rs | IP → TCP/UDP, Linux TUN, Windows Wintun API | MIT OR Apache-2.0, 0BSD и Apache-2.0 соответственно. Windows требует отдельного системного драйвера/DLL. Репозиторий не включает DLL. [Условия поставщика Wintun](https://www.wintun.net/) |
 | Hickory Proto, rusqlite | DNS wire, SQLite-сопоставления FakeIP | MIT OR Apache-2.0 и MIT. Cargo feature bundled включает SQLite. |
 | Tokio, hyper, serde, jsonschema, tracing | Runtime, HTTP, JSON, диагностика | Конкретные лицензии и версии перечислены в таблице зависимостей. |

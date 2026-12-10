@@ -5,6 +5,7 @@ use ipnet::IpNet;
 use socket2::Socket;
 use std::{
     cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
     io,
     mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -22,7 +23,7 @@ use windows_sys::Win32::{
 };
 
 mod host;
-pub(crate) use host::rename_interface;
+pub(crate) use host::{flush_dns_cache, rename_interface};
 mod tcp_ingress;
 mod wfp;
 pub(crate) use tcp_ingress::TcpIngress;
@@ -68,7 +69,7 @@ fn interface_luid(index: u32) -> io::Result<NET_LUID_LH> {
 }
 
 pub(crate) struct Routes {
-    rows: Vec<MIB_IPFORWARD_ROW2>,
+    rows: BTreeMap<IpNet, MIB_IPFORWARD_ROW2>,
     _firewall: Option<wfp::Session>,
 }
 
@@ -77,7 +78,7 @@ impl Routes {
         let index = device.if_index()?;
         let luid = interface_luid(index)?;
         let mut routes = Self {
-            rows: Vec::new(),
+            rows: BTreeMap::new(),
             _firewall: if cfg.strict_route {
                 Some(wfp::Session::install(cfg, luid)?)
             } else {
@@ -106,12 +107,9 @@ impl Routes {
                 row.SitePrefixLength = 0;
                 check(unsafe { SetIpInterfaceEntry(&mut row) })?;
             }
-            for net in super::captured_prefixes(cfg)? {
-                // A connected subnet already has an on-link route owned by Windows.
-                if cfg.address.iter().any(|a| a.trunc() == net) {
-                    continue;
-                }
-                routes.add(luid, net)?;
+            let gateway = Self::ipv4_gateway(cfg);
+            for net in Self::prefixes(cfg)? {
+                routes.create(net, Self::row(luid, net, gateway))?;
             }
         }
         if cfg.dns_mode != "disabled" {
@@ -120,7 +118,26 @@ impl Routes {
         Ok(routes)
     }
 
-    fn add(&mut self, luid: NET_LUID_LH, net: IpNet) -> io::Result<()> {
+    fn prefixes(cfg: &Inbound) -> io::Result<BTreeSet<IpNet>> {
+        if !cfg.auto_route {
+            return Ok(BTreeSet::new());
+        }
+        Ok(super::captured_prefixes(cfg)?
+            .into_iter()
+            // A connected subnet already has an on-link route owned by Windows.
+            .filter(|net| !cfg.address.iter().any(|a| a.trunc() == *net))
+            .collect())
+    }
+
+    fn ipv4_gateway(cfg: &Inbound) -> IpAddr {
+        // Windows synthesizes an on-link broadcast /32 for each IPv4 network
+        // route with a zero next hop. Using the virtual peer keeps overlapping
+        // CIDR replacements independent from those kernel-generated routes.
+        crate::system_stack::control_peer(&cfg.address, false)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED.into())
+    }
+
+    fn row(luid: NET_LUID_LH, net: IpNet, ipv4_gateway: IpAddr) -> MIB_IPFORWARD_ROW2 {
         let mut row = MIB_IPFORWARD_ROW2::default();
         // Windows initializes route lifetimes and default policy fields here.
         unsafe { InitializeIpForwardEntry(&mut row) };
@@ -130,20 +147,80 @@ impl Routes {
             PrefixLength: net.prefix_len(),
         };
         row.NextHop = sockaddr(if net.addr().is_ipv4() {
-            Ipv4Addr::UNSPECIFIED.into()
+            ipv4_gateway
         } else {
             Ipv6Addr::UNSPECIFIED.into()
         });
         row.Metric = 0;
         row.Protocol = MIB_IPPROTO_NETMGMT;
+        row
+    }
+
+    fn create(&mut self, prefix: IpNet, row: MIB_IPFORWARD_ROW2) -> io::Result<()> {
         check(unsafe { CreateIpForwardEntry2(&row) })?;
-        self.rows.push(row);
+        self.rows.insert(prefix, row);
+        Ok(())
+    }
+
+    fn delete(&mut self, prefix: &IpNet) -> io::Result<MIB_IPFORWARD_ROW2> {
+        check(unsafe { DeleteIpForwardEntry2(&self.rows[prefix]) })?;
+        Ok(self.rows.remove(prefix).unwrap())
+    }
+
+    pub fn update(
+        &mut self,
+        _before: &Inbound,
+        after: &Inbound,
+        device: &AsyncDevice,
+    ) -> io::Result<()> {
+        let luid = interface_luid(device.if_index()?)?;
+        let gateway = Self::ipv4_gateway(after);
+        let next = Self::prefixes(after)?;
+        let old: BTreeSet<_> = self.rows.keys().copied().collect();
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let result = (|| {
+            // Keep the old coverage until all new prefixes exist. In particular,
+            // rolling a transport exclusion must not release unrelated traffic.
+            for &prefix in next.difference(&old) {
+                self.create(prefix, Self::row(luid, prefix, gateway))
+                    .map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("cannot add Windows TUN route {prefix}: {error}"),
+                        )
+                    })?;
+                added.push(prefix);
+            }
+            for &prefix in old.difference(&next) {
+                removed.push((prefix, self.delete(&prefix)?));
+            }
+            Ok::<_, io::Error>(())
+        })();
+        if let Err(error) = result {
+            let mut rollback = Ok(());
+            for (prefix, row) in removed {
+                rollback = self.create(prefix, row).and(rollback);
+            }
+            for prefix in added.iter().rev() {
+                rollback = self.delete(prefix).map(|_| ()).and(rollback);
+            }
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(rollback) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!(
+                        "Windows TUN route update failed: {error}; rollback failed: {rollback}"
+                    ),
+                ),
+            });
+        }
         Ok(())
     }
 }
 impl Drop for Routes {
     fn drop(&mut self) {
-        for row in self.rows.iter().rev() {
+        for row in self.rows.values().rev() {
             // The key includes the Wintun LUID. A reused interface index cannot
             // match another adapter's route. The OS may already have removed it.
             unsafe { DeleteIpForwardEntry2(row) };
@@ -468,7 +545,7 @@ mod tests {
             ));
         }
         let mut owner = Routes {
-            rows: Vec::with_capacity(1),
+            rows: BTreeMap::new(),
             _firewall: None,
         };
         let mut row = MIB_IPFORWARD_ROW2::default();
@@ -483,8 +560,8 @@ mod tests {
         row.Protocol = MIB_IPPROTO_NETMGMT;
         row.ValidLifetime = 60;
         row.PreferredLifetime = 60;
-        check(unsafe { CreateIpForwardEntry2(&row) })?;
-        owner.rows.push(row); // cleanup is keyed by this LUID, prefix and next hop, including on panic
+        // Cleanup is keyed by this LUID, prefix and next hop, including on panic.
+        owner.create(IpNet::new(HOST.into(), 32).unwrap(), row)?;
         let peer = SocketAddr::new(HOST.into(), 443);
         let selected = udp_path(peer, Some(0))?;
         let ordinary = udp_path(peer, None)?;

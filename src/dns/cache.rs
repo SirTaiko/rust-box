@@ -141,11 +141,19 @@ impl Resolver {
             .to_vec()
             .map_err(|_| invalid("invalid DNS question"))?;
         let server = &self.config.servers[key.server];
+        #[cfg(windows)]
+        let physical_transports = Some(&self.physical_transports);
+        #[cfg(not(windows))]
+        let physical_transports = None;
         let reply = tokio::time::timeout(Duration::from_secs(8), async {
-            let mut r = server.exchange(dial, &packet, false).await?;
+            let mut r = server
+                .exchange(dial, &packet, false, physical_transports)
+                .await?;
             check_envelope(&r, id, q)?;
             if r.truncated() && server.kind == "udp" {
-                r = server.exchange(dial, &packet, true).await?;
+                r = server
+                    .exchange(dial, &packet, true, physical_transports)
+                    .await?;
                 check_envelope(&r, id, q)?;
             }
             Ok::<_, io::Error>(r)
