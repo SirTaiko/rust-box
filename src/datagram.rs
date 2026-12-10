@@ -3,12 +3,7 @@ use crate::{
     vless,
     wire::{Target, invalid},
 };
-use std::{
-    collections::HashMap,
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
-};
+use std::{collections::HashMap, io, sync::Arc};
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time::timeout};
 
 pub(crate) type Packet = (Target, Vec<u8>);
@@ -17,6 +12,7 @@ pub(crate) type Packet = (Target, Vec<u8>);
 pub(crate) async fn dispatch(
     shared: &Arc<Shared>,
     inbound: &str,
+    peer: Option<crate::process::Peer>,
     mut packets: mpsc::Receiver<Packet>,
     responses: mpsc::Sender<Packet>,
 ) {
@@ -30,10 +26,13 @@ pub(crate) async fn dispatch(
                 if let Some(active)=flows.get(&dst).filter(|s|!s.is_closed()){let _=active.try_send(data);continue;}
                 flows.retain(|_,s|!s.is_closed());
                 if flows.len()>=32 {continue;}
-                let Ok(flow)=shared.flow(inbound,&dst,"udp",None).await else {continue};
                 let (send,recv)=mpsc::channel(4);let _=send.try_send(data);flows.insert(dst.clone(),send);
-                let responses=responses.clone();
-                workers.spawn(async move{tokio::select!{_=flow.cancel.cancelled()=>{},_=forward(&flow,&dst,recv,responses)=>{}}});
+                let responses=responses.clone();let owner=shared.clone();let tag=inbound.to_owned();
+                workers.spawn(async move{
+                    let mut packets=crate::sniff::UdpPackets::new(recv);
+                    let Ok(flow)=owner.flow_with(&tag,&dst,"udp",None,peer,&mut packets).await else{return};
+                    tokio::select!{_=flow.cancel.cancelled()=>{},_=forward(&flow,&dst,packets,responses)=>{}}
+                });
             }
         }
     }
@@ -42,7 +41,7 @@ pub(crate) async fn dispatch(
 pub(crate) async fn forward(
     flow: &Flow,
     dst: &Target,
-    mut recv: mpsc::Receiver<Vec<u8>>,
+    mut recv: crate::sniff::UdpPackets,
     send: mpsc::Sender<Packet>,
 ) -> io::Result<()> {
     let Some(out) = flow.out() else {
@@ -63,22 +62,28 @@ pub(crate) async fn forward(
     match out.kind.as_str() {
         "direct" => {
             let socket = timeout(DEADLINE, async {
-                let ip = flow
-                    .context
-                    .lookup(&dst.host, None)
-                    .await?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| invalid("no destination address"))?;
-                let peer = std::net::SocketAddr::new(ip, dst.port);
-                let local = if peer.is_ipv4() {
-                    IpAddr::from(Ipv4Addr::UNSPECIFIED)
+                let addresses = if flow.addresses.is_empty() {
+                    flow.context.direct_ips(Some(out), &dst.host).await?
                 } else {
-                    IpAddr::from(Ipv6Addr::UNSPECIFIED)
+                    flow.addresses.clone()
                 };
-                let s = UdpSocket::bind((local, 0)).await?;
-                s.connect(peer).await?;
-                Ok::<_, io::Error>(s)
+                let mut last = invalid("no reachable UDP destination address");
+                for ip in addresses {
+                    let peer = std::net::SocketAddr::new(ip, dst.port);
+                    let socket = match flow.snapshot.egress.udp(peer).and_then(UdpSocket::from_std)
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            last = e;
+                            continue;
+                        }
+                    };
+                    match socket.connect(peer).await {
+                        Ok(()) => return Ok(socket),
+                        Err(e) => last = e,
+                    }
+                }
+                Err(last)
             })
             .await??;
             let source = socket.peer_addr()?;
@@ -93,7 +98,7 @@ pub(crate) async fn forward(
             }
         }
         "hysteria2" => {
-            let mut session = timeout(DEADLINE, flow.snapshot.hy(out))
+            let mut session = timeout(DEADLINE, flow.snapshot.hy(&flow.context, out))
                 .await??
                 .open_udp()?;
             loop {
@@ -105,7 +110,11 @@ pub(crate) async fn forward(
             }
         }
         "vless" => {
-            let stream = timeout(DEADLINE, out.dial_vless(dst, vless::Command::Udp)).await??;
+            let stream = timeout(
+                DEADLINE,
+                out.dial_vless(&flow.context, dst, vless::Command::Udp),
+            )
+            .await??;
             let xudp = out.tls.reality.is_some();
             let (mut r, mut w) = tokio::io::split(stream);
             let upload = async {

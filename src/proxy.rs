@@ -36,6 +36,10 @@ pub(crate) async fn serve(
 ) -> io::Result<()> {
     match accepted {
         Accepted::Tcp(mut tcp) => {
+            let peer = Some(crate::process::Peer::tcp(
+                tcp.peer_addr()?,
+                tcp.local_addr()?,
+            ));
             let kind = if inbound.kind == "mixed" {
                 let mut first = [0];
                 if timeout(DEADLINE, tcp.peek(&mut first)).await?? == 0 {
@@ -67,10 +71,15 @@ pub(crate) async fn serve(
                     let dst = Target::new(&req.host, req.port)?;
                     match req.command {
                         vless::Command::Tcp => {
-                            let flow = shared.flow(&inbound.tag, &dst, "tcp", None).await?;
+                            let mut payload = crate::sniff::TcpSource::new(async {
+                                vless::respond(&mut tcp).await?;
+                                Ok(tcp)
+                            });
+                            let flow = shared
+                                .flow_with(&inbound.tag, &dst, "tcp", None, peer, &mut payload)
+                                .await?;
                             let stream = flow.open_tcp().await?;
-                            vless::respond(&mut tcp).await?;
-                            flow.relay(tcp, stream).await
+                            flow.relay(payload.replay().await?, stream).await
                         }
                         vless::Command::Udp => {
                             vless::respond(&mut tcp).await?;
@@ -91,7 +100,7 @@ pub(crate) async fn serve(
                                 }
                                 Ok(())
                             };
-                            tokio::select! {r=up=>r,r=down=>r,_=dispatch(shared,&inbound.tag,rx,back)=>Ok(())}
+                            tokio::select! {r=up=>r,r=down=>r,_=dispatch(shared,&inbound.tag,peer,rx,back)=>Ok(())}
                         }
                     }
                 }
@@ -100,16 +109,24 @@ pub(crate) async fn serve(
         }
         Accepted::Hy(mvpn_hysteria2::Request::Tcp(req)) => {
             let dst = Target::parse(req.destination())?;
+            let mut pending = Some(req);
+            let mut payload =
+                crate::sniff::TcpSource::new(async { pending.take().unwrap().accept().await });
             let result = async {
-                let flow = shared.flow(&inbound.tag, &dst, "tcp", None).await?;
-                let stream = flow.open_tcp().await?;
-                Ok::<_, io::Error>((flow, stream))
+                let flow = shared
+                    .flow_with(&inbound.tag, &dst, "tcp", None, None, &mut payload)
+                    .await?;
+                let remote = flow.open_tcp().await?;
+                Ok::<_, io::Error>((flow, remote))
             }
             .await;
             match result {
-                Ok((flow, stream)) => flow.relay(req.accept().await?, stream).await,
+                Ok((flow, remote)) => flow.relay(payload.replay().await?, remote).await,
                 Err(e) => {
-                    req.reject().await?;
+                    drop(payload);
+                    if let Some(req) = pending {
+                        req.reject().await?;
+                    }
                     Err(e)
                 }
             }
@@ -126,7 +143,7 @@ pub(crate) async fn serve(
                     }
                 }
             };
-            tokio::select! {r=io=>r,_=dispatch(shared,&inbound.tag,rx,back)=>Ok(())}
+            tokio::select! {r=io=>r,_=dispatch(shared,&inbound.tag,None,rx,back)=>Ok(())}
         }
     }
 }
@@ -183,31 +200,43 @@ async fn reply(tcp: &mut TcpStream, status: u8, addr: SocketAddr) -> io::Result<
 async fn socks(shared: &Arc<Shared>, inbound: &Inbound, mut tcp: TcpStream) -> io::Result<()> {
     let (cmd, host, port) = timeout(DEADLINE, handshake(&mut tcp, &inbound.users)).await??;
     let zero = SocketAddr::from(([0, 0, 0, 0], 0));
+    let owner_peer = Some(crate::process::Peer::tcp(
+        tcp.peer_addr()?,
+        tcp.local_addr()?,
+    ));
     match cmd {
         1 => {
             let dst = Target::new(&host, port)?;
+            let mut pending = Some(tcp);
+            let mut payload = crate::sniff::TcpSource::new(async {
+                let mut tcp = pending.take().unwrap();
+                reply(&mut tcp, 0, zero).await?;
+                Ok(tcp)
+            });
             let result = async {
-                let flow = shared.flow(&inbound.tag, &dst, "tcp", None).await?;
+                let flow = shared
+                    .flow_with(&inbound.tag, &dst, "tcp", None, owner_peer, &mut payload)
+                    .await?;
                 let stream = flow.open_tcp().await?;
                 Ok::<_, io::Error>((flow, stream))
             }
             .await;
             match result {
-                Ok((flow, stream)) => {
-                    reply(&mut tcp, 0, zero).await?;
-                    flow.relay(tcp, stream).await
-                }
+                Ok((flow, stream)) => flow.relay(payload.replay().await?, stream).await,
                 Err(e) => {
-                    reply(
-                        &mut tcp,
-                        if e.kind() == io::ErrorKind::PermissionDenied {
-                            2
-                        } else {
-                            5
-                        },
-                        zero,
-                    )
-                    .await?;
+                    drop(payload);
+                    if let Some(mut tcp) = pending {
+                        reply(
+                            &mut tcp,
+                            if e.kind() == io::ErrorKind::PermissionDenied {
+                                2
+                            } else {
+                                5
+                            },
+                            zero,
+                        )
+                        .await?;
+                    }
                     Err(e)
                 }
             }
@@ -248,7 +277,7 @@ async fn socks(shared: &Arc<Shared>, inbound: &Inbound, mut tcp: TcpStream) -> i
                     }
                 }
             };
-            tokio::select! {r=io=>r,_=dispatch(shared,&inbound.tag,rx,back)=>Ok(())}
+            tokio::select! {r=io=>r,_=dispatch(shared,&inbound.tag,owner_peer,rx,back)=>Ok(())}
         }
         _ => {
             reply(&mut tcp, 7, zero).await?;

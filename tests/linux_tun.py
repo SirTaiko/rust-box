@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -39,12 +40,16 @@ def echo(sock, udp):
             sock.sendto(data, peer)
         else:
             c, _ = sock.accept()
-            with c:
-                while data := c.recv(16384):
-                    c.sendall(data)
+            threading.Thread(target=echo_stream, args=(c,), daemon=True).start()
 
 
-def test(native, reference, mtu=None):
+def echo_stream(c):
+    with c:
+        while data := c.recv(16384):
+            c.sendall(data)
+
+
+def test(native, reference, mtu=None, stack=None):
     interfaces = {name for _, name in socket.if_nameindex()}
     if interfaces != {"lo"} or os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"):
         raise RuntimeError("requires a fresh network namespace")
@@ -67,6 +72,19 @@ def test(native, reference, mtu=None):
                                 "address": ["192.0.2.1/30"], "auto_route": False}],
                   "outbounds": [{"type": "vless", "tag": "remote", "server": "127.0.0.1", "server_port": reference_port,
                                  "uuid": user, "packet_encoding": ""}]}
+        if stack:
+            config["inbounds"][0]["stack"] = stack
+        if stack == "system":
+            config["inbounds"][0]["address"].append("fd00:ab::1/126")
+            server["route"]["rules"][0]["ip_cidr"] = ["198.51.100.40/31", "2001:db8:2::/64"]
+            # Only the original application's TCP sockets match. Passing the accepted
+            # NAT socket (owned by mvpn-core) into process matching would deny the echo.
+            config["outbounds"].append({"type": "block", "tag": "deny"})
+            config["route"] = {"rules": [
+                {"network": "udp", "outbound": "remote"},
+                {"process_name": Path(sys.executable).resolve().name, "outbound": "remote"}
+            ], "final": "deny"}
+
         if mtu is not None:
             config["inbounds"][0]["mtu"] = mtu
         with run(reference, tmp, "server", server), run(native, tmp, "client", config) as (proc, path):
@@ -77,6 +95,9 @@ def test(native, reference, mtu=None):
             wait_for(peer_ready)
             wait_for(lambda: "coretest0" in {n for _, n in socket.if_nameindex()})
             subprocess.run(["ip", "route", "add", "198.51.100.40/32", "dev", "coretest0"], check=True)
+            if stack == "system":
+                subprocess.run(["ip","route","add","198.51.100.41/32","dev","coretest0"],check=True)
+                subprocess.run(["ip","-6","route","add","2001:db8:2::/64","dev","coretest0"],check=True)
             info = json.loads(subprocess.check_output(["ip", "-json", "link", "show", "dev", "coretest0"]))
             assert info[0]["mtu"] == (mtu or 65535)
             index = socket.if_nametoindex("coretest0")
@@ -91,15 +112,49 @@ def test(native, reference, mtu=None):
                                 assert reader.read(len(b"through-real-tun")) == b"through-real-tun"
                         else:
                             assert c.recv(64) == b"through-real-tun"
+                if stack == "system":
+                    # These TCP flows share the local port but have different destinations.
+                    # Interleave payload and half-close to exercise both translation tables.
+                    with contextlib.ExitStack() as sockets:
+                        data = os.urandom(96 * 1024 + 19)
+                        clients = []
+                        origin_port = 0
+                        for dest in ["198.51.100.40", "198.51.100.41"]:
+                            c = sockets.enter_context(socket.socket())
+                            c.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                            c.bind(("192.0.2.1",origin_port))
+                            origin_port = c.getsockname()[1]
+                            c.settimeout(4)
+                            c.connect((dest,tcp.getsockname()[1]))
+                            clients.append(c)
+                        # A kernel TCP listener and two accepted kernel sockets provide
+                        # independent evidence that this is the system stack.
+                        def established():
+                            rows = subprocess.check_output(["ss","-H","-tn4","state","established"], text=True).splitlines()
+                            return len([r for r in rows if "192.0.2.2:" in r and "192.0.2.1%coretest0:" in r]) >= 2
+                        wait_for(established)
+                        for i,c in enumerate(clients):
+                            c.sendall(bytes([i])+data)
+                            c.shutdown(socket.SHUT_WR)
+                        for i,c in enumerate(clients):
+                            with c.makefile("rb") as r:
+                                assert r.read() == bytes([i])+data
+                    with socket.socket(socket.AF_INET6) as c:
+                        c.settimeout(4); c.connect(("2001:db8:2::10",tcp.getsockname()[1]))
+                        c.sendall(data); c.shutdown(socket.SHUT_WR)
+                        with c.makefile("rb") as r: assert r.read() == data
             verify()
-            config["route"] = {"rules": [{"port": 1, "action": "reject"}]}
+            config.setdefault("route", {"rules": []})["rules"].insert(0, {"port": 1, "action": "reject"})
             path.write_text(json.dumps(config))
             proc.send_signal(signal.SIGHUP)
             time.sleep(.15)
             assert socket.if_nametoindex("coretest0") == index
             verify()
+        if stack == "system":
+            listeners = subprocess.check_output(["ss","-H","-ltn"],text=True)
+            assert "192.0.2.1%coretest0:" not in listeners and "fd00:ab::1%coretest0" not in listeners
         wait_for(lambda: {n for _, n in socket.if_nameindex()} == {"lo"})
-    print("Linux TUN TCP/UDP echo, interface preserved on reload, cleanup passed")
+    print(f"Linux TUN {stack or 'default'} TCP/UDP echo, interface preserved on reload, cleanup passed")
 
 
 if __name__ == "__main__":
@@ -107,5 +162,6 @@ if __name__ == "__main__":
     p.add_argument("native", type=Path)
     p.add_argument("sing_box", type=Path)
     p.add_argument("--mtu", type=int, help="Omit to test the sing-box default of 65535")
+    p.add_argument("--stack", choices=["system","smoltcp"])
     a = p.parse_args()
-    test(a.native.resolve(), a.sing_box.resolve(), a.mtu)
+    test(a.native.resolve(), a.sing_box.resolve(), a.mtu, a.stack)

@@ -1,5 +1,5 @@
 //! Set SING_BOX_BIN and MVPN_CORE_BIN to absolute executable paths and run the ignored tests.
-use mvpn_hysteria2::{ClientConfig, Request, Server, ServerConfig};
+use mvpn_hysteria2::{BbrProfile, ClientConfig, CongestionControl, Request, Server, ServerConfig};
 use serde_json::{Value, json};
 use std::{
     env, fs, io,
@@ -202,6 +202,26 @@ async fn exercise_client() {
     let bad = config("wrong").connect().await;
     assert!(matches!(bad,Err(e) if e.kind()==io::ErrorKind::PermissionDenied));
     let client = config("loopback-secret").connect().await.unwrap();
+    assert_eq!(
+        client.congestion_control(),
+        CongestionControl::Bbr(BbrProfile::Standard)
+    );
+    for name in ["conservative", "standard", "aggressive"] {
+        let c = config("loopback-secret")
+            .with_bbr_profile(name)
+            .unwrap()
+            .with_up_mbps(25)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        // The zero download request makes the peer answer "auto", overriding fixed local upload.
+        assert_eq!(
+            c.congestion_control(),
+            CongestionControl::Bbr(BbrProfile::parse(name).unwrap())
+        );
+        verify_bulk(c.open_tcp(&tcp_addr).await.unwrap()).await;
+    }
     let mut stream = client.open_tcp(&tcp_addr).await.unwrap();
     stream.write_all(b"native client\n").await.unwrap();
     let mut echo = [0; 14];
@@ -230,6 +250,8 @@ async fn exercise_client() {
     let bad = config("loopback-secret").connect().await;
     assert!(matches!(bad,Err(e) if e.kind()==io::ErrorKind::PermissionDenied));
     let client = config("loopback-secret")
+        .with_bbr_profile("aggressive")
+        .unwrap()
         .with_up_mbps(10)
         .unwrap()
         .with_down_mbps(10)
@@ -237,10 +259,27 @@ async fn exercise_client() {
         .connect()
         .await
         .unwrap();
+    assert_eq!(
+        client.congestion_control(),
+        CongestionControl::Brutal {
+            bytes_per_second: 125_000
+        }
+    );
     verify_fixed_rate(client.open_tcp(&tcp_addr).await.unwrap()).await;
     let mut session = client.open_udp().unwrap();
     session.send(&udp_addr, b"limited").unwrap();
     assert_eq!(session.recv().await.unwrap().1, b"limited");
+}
+
+async fn verify_bulk(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+    // Split to make sure the destination can apply backpressure on both legs.
+    let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+    let mut echo = vec![0; payload.len()];
+    let (mut reader, mut writer) = tokio::io::split(&mut stream);
+    let (written, read) = tokio::join!(writer.write_all(&payload), reader.read_exact(&mut echo));
+    written.unwrap();
+    read.unwrap();
+    assert_eq!(payload, echo);
 }
 
 // A 128 KiB echo requires just over one second of transmission at the negotiated
@@ -408,10 +447,38 @@ async fn exercise_binaries() {
             }],
             "route":{"final":"hy"}
         });
-        {
+        let (bad_field, mut bad_config, field_path) = if client == &core {
+            (
+                "outbounds",
+                client_config.clone(),
+                "$/outbounds/0/bbr_profile",
+            )
+        } else {
+            (
+                "inbounds",
+                server_config.clone(),
+                "$/inbounds/0/bbr_profile",
+            )
+        };
+        bad_config[bad_field][0]["bbr_profile"] = "impossible".into();
+        let bad_file = lab.dir.path().join("bad-bbr.json");
+        fs::write(&bad_file, serde_json::to_vec(&bad_config).unwrap()).unwrap();
+        let result = Command::new(&core)
+            .args(["check", "-c"])
+            .arg(bad_file)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(field_path));
+
+        for name in ["", "conservative", "standard", "aggressive"] {
+            server_config["inbounds"][0]["bbr_profile"] = name.into();
+            client_config["outbounds"][0]["bbr_profile"] = name.into();
             let _server = lab.run(server, server_config.clone()).await;
             let _client = lab.run(client, client_config.clone()).await;
             verify_socks(proxy, tcp.clone(), udp.clone()).await;
+            let (stream, _) = socks(proxy, 1, tcp.parse().unwrap()).await;
+            verify_bulk(stream).await;
         }
         // Exercise both binary config parsers and force a cap on the native sender.
         let outbound = &mut client_config["outbounds"][0];

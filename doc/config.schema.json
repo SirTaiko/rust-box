@@ -146,6 +146,9 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 253
+                  },
+                  "domain_resolver": {
+                    "$ref": "#/$defs/resolverRef"
                   }
                 },
                 "additionalProperties": false,
@@ -561,6 +564,21 @@
         },
         "disable_cache": {
           "type": "boolean"
+        },
+        "direct_mode_server": {
+          "type": "string"
+        },
+        "optimistic": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "timeout": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false,
@@ -1068,6 +1086,14 @@
               "tls": {
                 "$ref": "#/$defs/serverTls"
               },
+              "bbr_profile": {
+                "enum": [
+                  "",
+                  "conservative",
+                  "standard",
+                  "aggressive"
+                ]
+              },
               "up_mbps": {
                 "type": "integer",
                 "minimum": 0,
@@ -1122,7 +1148,8 @@
                     "items": {
                       "type": "string",
                       "minLength": 1
-                    }
+                    },
+                    "maxItems": 1024
                   }
                 ]
               },
@@ -1139,13 +1166,86 @@
                 ]
               },
               "auto_route": {
-                "const": false
+                "type": "boolean"
               },
               "strict_route": {
-                "const": false
+                "type": "boolean"
               },
               "stack": {
-                "const": "smoltcp"
+                "enum": [
+                  "",
+                  "system",
+                  "smoltcp"
+                ]
+              },
+              "dns_mode": {
+                "enum": [
+                  "disabled",
+                  "native",
+                  "hijack",
+                  ""
+                ]
+              },
+              "dns_address": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "maxItems": 1024
+                  }
+                ]
+              },
+              "route_address": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "maxItems": 1024
+                  }
+                ]
+              },
+              "route_exclude_address": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "maxItems": 1024
+                  }
+                ]
+              },
+              "iproute2_rule_index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 32760
+              },
+              "iproute2_table_index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2147483647
+              },
+              "auto_redirect": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -1190,6 +1290,24 @@
                 "const": "direct"
               },
               "tag": {
+                "type": "string"
+              },
+              "domain_resolver": {
+                "$ref": "#/$defs/resolverRef"
+              },
+              "tcp_fast_open": {
+                "const": false
+              },
+              "tcp_multi_path": {
+                "const": false
+              },
+              "connect_timeout": {
+                "type": "string"
+              },
+              "tcp_keep_alive": {
+                "type": "string"
+              },
+              "tcp_keep_alive_interval": {
                 "type": "string"
               }
             },
@@ -1298,6 +1416,24 @@
                 "enum": [
                   "tcp"
                 ]
+              },
+              "domain_resolver": {
+                "$ref": "#/$defs/resolverRef"
+              },
+              "tcp_fast_open": {
+                "const": false
+              },
+              "tcp_multi_path": {
+                "const": false
+              },
+              "connect_timeout": {
+                "type": "string"
+              },
+              "tcp_keep_alive": {
+                "type": "string"
+              },
+              "tcp_keep_alive_interval": {
+                "type": "string"
               }
             },
             "required": [
@@ -1358,6 +1494,36 @@
               },
               "tls": {
                 "$ref": "#/$defs/realityTls"
+              },
+              "domain_resolver": {
+                "$ref": "#/$defs/resolverRef"
+              },
+              "tcp_fast_open": {
+                "const": false
+              },
+              "tcp_multi_path": {
+                "const": false
+              },
+              "connect_timeout": {
+                "type": "string"
+              },
+              "tcp_keep_alive": {
+                "type": "string"
+              },
+              "tcp_keep_alive_interval": {
+                "type": "string"
+              },
+              "multiplex": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enabled"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -1401,6 +1567,14 @@
               "tls": {
                 "$ref": "#/$defs/clientTls"
               },
+              "bbr_profile": {
+                "enum": [
+                  "",
+                  "conservative",
+                  "standard",
+                  "aggressive"
+                ]
+              },
               "up_mbps": {
                 "type": "integer",
                 "minimum": 0,
@@ -1410,6 +1584,9 @@
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 4294967295
+              },
+              "domain_resolver": {
+                "$ref": "#/$defs/resolverRef"
               }
             },
             "required": [
@@ -1563,7 +1740,8 @@
             "route",
             "reject",
             "hijack-dns",
-            "resolve"
+            "resolve",
+            "sniff"
           ]
         },
         "outbound": {
@@ -1686,9 +1864,243 @@
             "prefer_ipv4",
             "prefer_ipv6"
           ]
+        },
+        "type": {
+          "enum": [
+            "default",
+            "logical"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "and",
+            "or"
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/routeCondition"
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "domain_regex": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        },
+        "process_name": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        },
+        "protocol": {
+          "oneOf": [
+            {
+              "enum": [
+                "dns",
+                "http",
+                "tls",
+                "quic"
+              ]
+            },
+            {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "dns",
+                  "http",
+                  "tls",
+                  "quic"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        },
+        "ip_is_private": {
+          "const": true
+        },
+        "rule_set": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        },
+        "sniffer": {
+          "oneOf": [
+            {
+              "enum": [
+                "dns",
+                "http",
+                "tls",
+                "quic"
+              ]
+            },
+            {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "dns",
+                  "http",
+                  "tls",
+                  "quic"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        },
+        "timeout": {
+          "type": "string",
+          "maxLength": 20
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "logical"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "rules",
+              "mode"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "inbound"
+                  ]
+                },
+                {
+                  "required": [
+                    "network"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain_suffix"
+                  ]
+                },
+                {
+                  "required": [
+                    "ip_cidr"
+                  ]
+                },
+                {
+                  "required": [
+                    "port"
+                  ]
+                },
+                {
+                  "required": [
+                    "clash_mode"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain_regex"
+                  ]
+                },
+                {
+                  "required": [
+                    "process_name"
+                  ]
+                },
+                {
+                  "required": [
+                    "protocol"
+                  ]
+                },
+                {
+                  "required": [
+                    "ip_is_private"
+                  ]
+                },
+                {
+                  "required": [
+                    "rule_set"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "rules"
+                  ]
+                },
+                {
+                  "required": [
+                    "mode"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     "route": {
       "type": "object",
@@ -1702,6 +2114,96 @@
         },
         "final": {
           "type": "string"
+        },
+        "auto_detect_interface": {
+          "type": "boolean"
+        },
+        "default_domain_resolver": {
+          "$ref": "#/$defs/resolverRef"
+        },
+        "rule_set": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "local"
+                  },
+                  "tag": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  },
+                  "format": {
+                    "const": "binary"
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  }
+                },
+                "required": [
+                  "type",
+                  "tag",
+                  "format",
+                  "path"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "remote"
+                  },
+                  "tag": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  },
+                  "format": {
+                    "const": "binary"
+                  },
+                  "url": {
+                    "type": "string",
+                    "maxLength": 4096
+                  },
+                  "http_client": {
+                    "type": "object",
+                    "properties": {
+                      "detour": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512
+                      }
+                    },
+                    "required": [],
+                    "additionalProperties": false
+                  },
+                  "initial_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  },
+                  "update_interval": {
+                    "type": "string",
+                    "maxLength": 20
+                  }
+                },
+                "required": [
+                  "type",
+                  "tag",
+                  "format",
+                  "url"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "maxItems": 64
         }
       },
       "additionalProperties": false
@@ -1720,6 +2222,9 @@
             "warn",
             "error"
           ]
+        },
+        "timestamp": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -1792,6 +2297,352 @@
         "reality"
       ],
       "additionalProperties": false
+    },
+    "resolverRef": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "properties": {
+            "server": {
+              "type": "string",
+              "minLength": 1
+            },
+            "strategy": {
+              "enum": [
+                "ipv4_only",
+                "ipv6_only",
+                "prefer_ipv4",
+                "prefer_ipv6",
+                ""
+              ]
+            }
+          },
+          "required": [
+            "server"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "routeCondition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "inbound": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        },
+        "network": {
+          "oneOf": [
+            {
+              "enum": [
+                "tcp",
+                "udp"
+              ]
+            },
+            {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "tcp",
+                  "udp"
+                ]
+              }
+            }
+          ]
+        },
+        "domain": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        },
+        "domain_suffix": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        },
+        "ip_cidr": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        },
+        "port": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              }
+            }
+          ]
+        },
+        "clash_mode": {
+          "enum": [
+            "Rule",
+            "Direct"
+          ]
+        },
+        "invert": {
+          "type": "boolean"
+        },
+        "type": {
+          "enum": [
+            "default",
+            "logical"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "and",
+            "or"
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/routeCondition"
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "domain_regex": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        },
+        "process_name": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        },
+        "protocol": {
+          "oneOf": [
+            {
+              "enum": [
+                "dns",
+                "http",
+                "tls",
+                "quic"
+              ]
+            },
+            {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "dns",
+                  "http",
+                  "tls",
+                  "quic"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        },
+        "ip_is_private": {
+          "const": true
+        },
+        "rule_set": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "minItems": 1,
+              "maxItems": 1024
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "logical"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "rules",
+              "mode"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "inbound"
+                  ]
+                },
+                {
+                  "required": [
+                    "network"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain_suffix"
+                  ]
+                },
+                {
+                  "required": [
+                    "ip_cidr"
+                  ]
+                },
+                {
+                  "required": [
+                    "port"
+                  ]
+                },
+                {
+                  "required": [
+                    "clash_mode"
+                  ]
+                },
+                {
+                  "required": [
+                    "domain_regex"
+                  ]
+                },
+                {
+                  "required": [
+                    "process_name"
+                  ]
+                },
+                {
+                  "required": [
+                    "protocol"
+                  ]
+                },
+                {
+                  "required": [
+                    "ip_is_private"
+                  ]
+                },
+                {
+                  "required": [
+                    "rule_set"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "rules"
+                  ]
+                },
+                {
+                  "required": [
+                    "mode"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
     }
   }
 }

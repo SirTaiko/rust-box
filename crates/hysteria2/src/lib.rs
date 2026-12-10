@@ -1,12 +1,15 @@
 //! Native HTTP/3 authentication and TCP/UDP proxying over Hysteria 2.
 //! Uses the host's Tokio runtime. Callers own routing and destination sockets.
+mod bbr;
 mod client;
 mod congestion;
 mod server;
 mod udp;
 mod wire;
 
+pub use bbr::Profile as BbrProfile;
 pub use client::{Client, ClientConfig};
+pub use congestion::CongestionControl;
 pub use server::{Request, Server, ServerConfig, TcpRequest};
 pub use udp::UdpSession;
 

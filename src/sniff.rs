@@ -1,0 +1,322 @@
+//! Bounded, non-destructive inspection. Protocol detection is only requested
+//! when evaluation actually reaches a matching `sniff` action.
+mod quic;
+use crate::wire::valid_host;
+use bytes::{Buf, BytesMut};
+use hickory_proto::op::{Message, MessageType, OpCode};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    sync::mpsc,
+    time::{Instant, timeout_at},
+};
+use tokio_rustls::rustls;
+const MAX: usize = 32 * 1024;
+#[derive(Default, Clone)]
+pub(crate) struct Found {
+    pub protocol: &'static str,
+    pub domain: Option<String>,
+}
+enum Check {
+    Hit(Found),
+    More,
+    Miss,
+}
+fn found(protocol: &'static str, domain: Option<&str>) -> Check {
+    Check::Hit(Found {
+        protocol,
+        domain: domain
+            .filter(|s| valid_host(s) && s.parse::<std::net::IpAddr>().is_err())
+            .map(str::to_ascii_lowercase),
+    })
+}
+pub fn duration(s: &str) -> Option<Duration> {
+    if s.is_empty() || s == "0s" {
+        return Some(Duration::from_millis(300));
+    }
+    let (val, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let scale = match unit {
+        "ms" => 1,
+        "s" => 1000,
+        _ => return None,
+    };
+    let n = val.parse::<u64>().ok()?.checked_mul(scale)?;
+    (1..=10_000).contains(&n).then(|| Duration::from_millis(n))
+}
+fn dns(bytes: &[u8]) -> Check {
+    if bytes.len() < 12 {
+        return Check::More;
+    }
+    if bytes[2] & 0xf8 != 0 || bytes[4..6] != [0, 1] {
+        return Check::Miss;
+    }
+    if Message::from_vec(bytes).is_ok_and(|m| {
+        m.message_type() == MessageType::Query
+            && m.op_code() == OpCode::Query
+            && m.queries().len() == 1
+    }) {
+        found("dns", None)
+    } else {
+        Check::Miss
+    }
+}
+fn tls(bytes: &[u8]) -> Check {
+    if bytes.is_empty() {
+        return Check::More;
+    }
+    if bytes[0] != 22 || bytes.get(1).is_some_and(|b| *b != 3) {
+        return Check::Miss;
+    }
+    let mut accept = rustls::server::Acceptor::default();
+    let mut reader = std::io::Cursor::new(bytes);
+    while reader.position() < (bytes.len() as u64) {
+        if !matches!(accept.read_tls(&mut reader),Ok(n) if n>0) {
+            return Check::Miss;
+        }
+        match accept.accept() {
+            Ok(Some(ch)) => return found("tls", ch.client_hello().server_name()),
+            Ok(None) => {}
+            Err(_) => return Check::Miss,
+        }
+    }
+    Check::More
+}
+fn http(bytes: &[u8]) -> Check {
+    let method = bytes.iter().take_while(|c| **c != b' ').take(17);
+    if method.clone().count() > 16 || !method.clone().all(|c| c.is_ascii_uppercase() || *c == b'-')
+    {
+        return Check::Miss;
+    }
+    let mut fields = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut fields);
+    match req.parse(bytes) {
+        Ok(httparse::Status::Complete(_)) => {
+            let host = req
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("host"))
+                .and_then(|h| std::str::from_utf8(h.value).ok())
+                .and_then(|name| name.trim().parse::<hyper::http::uri::Authority>().ok());
+            found(
+                "http",
+                host.as_ref().map(|a| a.host().trim_matches(['[', ']'])),
+            )
+        }
+        Ok(httparse::Status::Partial) => Check::More,
+        Err(_) => Check::Miss,
+    }
+}
+fn tcp_packet(bytes: &[u8], name: &str) -> Check {
+    match name {
+        "tls" => tls(bytes),
+        "http" => http(bytes),
+        "dns" => {
+            if bytes.len() < 2 {
+                return Check::More;
+            }
+            let n = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+            if !(12..=MAX - 2).contains(&n) {
+                return Check::Miss;
+            }
+            if bytes.len() >= 8 && (bytes[4] & 0xf8 != 0 || bytes[6..8] != [0, 1]) {
+                return Check::Miss;
+            }
+            if bytes.len() < n + 2 {
+                Check::More
+            } else {
+                dns(&bytes[2..n + 2])
+            }
+        }
+        _ => Check::Miss,
+    }
+}
+fn choose(names: &[String], mut check: impl FnMut(&str) -> Check) -> Check {
+    let mut incomplete = false;
+    for name in names {
+        match check(name) {
+            hit @ Check::Hit(_) => return hit,
+            Check::More => incomplete = true,
+            Check::Miss => {}
+        }
+    }
+    if incomplete { Check::More } else { Check::Miss }
+}
+#[async_trait::async_trait]
+pub(crate) trait Source: Send {
+    async fn sniff(&mut self, names: &[String], wait: Duration) -> io::Result<Found>;
+}
+#[async_trait::async_trait]
+impl Source for Found {
+    async fn sniff(&mut self, names: &[String], _: Duration) -> io::Result<Found> {
+        Ok(if names.iter().any(|name| name == self.protocol) {
+            self.clone()
+        } else {
+            Self::default()
+        })
+    }
+}
+/// Some application protocols require a positive CONNECT/upgrade response
+/// before the client sends payload. Defer that response to the first sniff or
+/// to a successful outbound dial when no matching rule inspects the payload.
+pub(crate) struct TcpSource<T, F> {
+    open: Option<F>,
+    inner: Option<T>,
+    prefix: BytesMut,
+}
+impl<T, F> TcpSource<T, F>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    pub fn new(open: F) -> Self {
+        Self {
+            open: Some(open),
+            inner: None,
+            prefix: BytesMut::new(),
+        }
+    }
+    async fn open(&mut self) -> io::Result<()> {
+        if let Some(open) = self.open.take() {
+            self.inner = Some(open.await?);
+        }
+        Ok(())
+    }
+    pub async fn replay(mut self) -> io::Result<Replay<T>> {
+        self.open().await?;
+        Ok(Replay {
+            inner: self.inner.unwrap(),
+            prefix: self.prefix,
+        })
+    }
+}
+#[async_trait::async_trait]
+impl<T, F> Source for TcpSource<T, F>
+where
+    T: AsyncRead + Unpin + Send,
+    F: Future<Output = io::Result<T>> + Send,
+{
+    async fn sniff(&mut self, names: &[String], wait: Duration) -> io::Result<Found> {
+        if !names
+            .iter()
+            .any(|n| matches!(n.as_str(), "tls" | "http" | "dns"))
+        {
+            return Ok(Found::default());
+        }
+        let deadline = Instant::now() + wait;
+        self.open().await?;
+        loop {
+            match choose(names, |name| tcp_packet(&self.prefix, name)) {
+                Check::Hit(found) => return Ok(found),
+                Check::Miss => return Ok(Found::default()),
+                Check::More => {}
+            }
+            if self.prefix.len() >= MAX {
+                return Ok(Found::default());
+            }
+            let mut chunk = [0; 4096];
+            let cap = chunk.len().min(MAX - self.prefix.len());
+            match timeout_at(
+                deadline,
+                self.inner.as_mut().unwrap().read(&mut chunk[..cap]),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Err(_) => return Ok(Found::default()),
+                Ok(Ok(n)) => self.prefix.extend_from_slice(&chunk[..n]),
+                Ok(Err(e)) => return Err(e),
+            }
+        }
+    }
+}
+pub(crate) struct Replay<T> {
+    inner: T,
+    prefix: BytesMut,
+}
+impl<T: AsyncRead + Unpin> AsyncRead for Replay<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.prefix.is_empty() {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        let n = buf.remaining().min(self.prefix.len());
+        buf.put_slice(&self.prefix[..n]);
+        self.prefix.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for Replay<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+pub(crate) struct UdpPackets {
+    prefix: VecDeque<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+impl UdpPackets {
+    pub fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            prefix: VecDeque::new(),
+            rx,
+        }
+    }
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        if let Some(p) = self.prefix.pop_front() {
+            Some(p)
+        } else {
+            self.rx.recv().await
+        }
+    }
+}
+#[async_trait::async_trait]
+impl Source for UdpPackets {
+    async fn sniff(&mut self, names: &[String], wait: Duration) -> io::Result<Found> {
+        if !names.iter().any(|s| matches!(s.as_str(), "dns" | "quic")) {
+            return Ok(Found::default());
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(first) = self.prefix.front() {
+                match choose(names, |n| match n {
+                    "dns" => match dns(first) {
+                        Check::More => Check::Miss,
+                        c => c,
+                    },
+                    "quic" => quic::inspect(&self.prefix),
+                    _ => Check::Miss,
+                }) {
+                    Check::Hit(value) => return Ok(value),
+                    Check::Miss => break,
+                    Check::More => {}
+                }
+            }
+            if self.prefix.len() >= 8 || self.prefix.iter().map(Vec::len).sum::<usize>() >= MAX {
+                break;
+            }
+            match timeout_at(deadline, self.rx.recv()).await {
+                Ok(Some(packet)) => self.prefix.push_back(packet),
+                _ => break,
+            }
+        }
+        Ok(Found::default())
+    }
+}

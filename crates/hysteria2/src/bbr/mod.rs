@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: MIT
+// Adapted from apernet/hysteria under MIT. See NOTICE.md.
+mod sampler;
+use sampler::{Sampler, Window, bytes_for, rate};
+use std::io;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Profile {
+    Conservative,
+    #[default]
+    Standard,
+    Aggressive,
+}
+impl Profile {
+    pub fn parse(name: &str) -> io::Result<Self> {
+        match name {
+            "conservative" => Ok(Self::Conservative),
+            "" | "standard" => Ok(Self::Standard),
+            "aggressive" => Ok(Self::Aggressive),
+            _ => Err(crate::invalid("unknown Hysteria2 BBR profile")),
+        }
+    }
+    fn tuning(self) -> Tuning {
+        match self {
+            Self::Conservative => Tuning {
+                startup_pacing: 2.25,
+                startup_window: 1.75,
+                bandwidth_window: 1.75,
+                plateau_rounds: 2,
+            },
+            Self::Standard => Tuning {
+                startup_pacing: 2.885,
+                startup_window: 2.0,
+                bandwidth_window: 2.0,
+                plateau_rounds: 3,
+            },
+            Self::Aggressive => Tuning {
+                startup_pacing: 3.0,
+                startup_window: 2.25,
+                bandwidth_window: 2.5,
+                plateau_rounds: 4,
+            },
+        }
+    }
+}
+
+struct Tuning {
+    startup_pacing: f64,
+    startup_window: f64,
+    bandwidth_window: f64,
+    plateau_rounds: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    Startup,
+    Drain,
+    ProbeBw,
+    ProbeRtt,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Recovery {
+    Off,
+    Conservation,
+    Growth,
+}
+
+const NS: u64 = 1_000_000_000;
+const PACING_CYCLE: [f64; 8] = [1.25, 0.75, 1., 1., 1., 1., 1., 1.];
+
+#[derive(Clone)]
+pub(super) struct Sender {
+    profile: Profile,
+    phase: Phase,
+    sampler: Sampler,
+    max_bw: Window<()>,
+    min_rtt: Option<(u64, u64)>, // minimum RTT, observation time
+    transport_min_rtt: Option<u64>,
+    round: u64,
+    round_end: Option<u64>,
+    previous_bw: u64,
+    plateau: u8,
+    full: bool,
+    last_limited: bool,
+    saw_unlimited: bool,
+    overshoot_loss: Option<u64>,
+    round_loss_events: u32,
+    round_bytes_lost: u64,
+    mtu: u64,
+    cwnd: u64,
+    pacing_bps: u64,
+    pacing_gain: f64,
+    cwnd_gain: f64,
+    cycle: usize,
+    cycle_start: u64,
+    probe_exit: Option<u64>,
+    probe_round: bool,
+    from_idle: bool,
+    recovery: Recovery,
+    recovery_end: u64,
+    recovery_window: u64,
+    random: fastrand::Rng,
+    #[cfg(test)]
+    draws: std::collections::VecDeque<usize>,
+}
+
+impl Sender {
+    pub fn new(profile: Profile, mtu: u16) -> Self {
+        let mtu = u64::from(mtu);
+        let tuning = profile.tuning();
+        Self {
+            profile,
+            phase: Phase::Startup,
+            sampler: Sampler::default(),
+            max_bw: Window::default(),
+            min_rtt: None,
+            transport_min_rtt: None,
+            round: 0,
+            round_end: None,
+            previous_bw: 0,
+            plateau: 0,
+            full: false,
+            last_limited: false,
+            saw_unlimited: false,
+            overshoot_loss: (profile == Profile::Conservative).then_some(0),
+            round_loss_events: 0,
+            round_bytes_lost: 0,
+            mtu,
+            cwnd: 32 * mtu,
+            pacing_bps: 0,
+            pacing_gain: tuning.startup_pacing,
+            cwnd_gain: tuning.startup_window,
+            cycle: 0,
+            cycle_start: 0,
+            probe_exit: None,
+            probe_round: false,
+            from_idle: false,
+            recovery: Recovery::Off,
+            recovery_end: 0,
+            recovery_window: 20_000 * mtu,
+            random: fastrand::Rng::new(),
+            #[cfg(test)]
+            draws: Default::default(),
+        }
+    }
+    pub fn sent(&mut self, now: u64, prior_flight: u64, number: u64, size: u16) {
+        if prior_flight == 0 && self.sampler.limited_until.is_some() {
+            self.from_idle = true;
+        }
+        self.sampler.sent(
+            now,
+            prior_flight,
+            number,
+            u64::from(size),
+            self.profile == Profile::Conservative,
+        );
+    }
+    pub fn app_limited(&mut self, flight: u64) {
+        if flight < self.window() {
+            self.sampler.limited_until = Some(self.sampler.last_sent);
+        }
+    }
+    pub fn rtt(&mut self, ns: u64) {
+        if ns > 0 {
+            self.transport_min_rtt = Some(self.transport_min_rtt.map_or(ns, |old| old.min(ns)));
+        }
+    }
+    fn rtt_value(&self) -> u64 {
+        self.min_rtt
+            .map(|(rtt, _)| rtt)
+            .or(self.transport_min_rtt)
+            .unwrap_or(NS / 10)
+    }
+    fn target(&self, gain: f64) -> u64 {
+        let bdp = bytes_for(self.max_bw.best(), self.rtt_value());
+        let target = (gain * bdp as f64) as u64;
+        if target == 0 {
+            (gain * (32 * self.mtu) as f64) as u64
+        } else {
+            target
+        }
+        .max(4 * self.mtu)
+    }
+    pub fn pacing(&self) -> u64 {
+        if self.pacing_bps > 0 {
+            return self.pacing_bps;
+        }
+        (self.profile.tuning().startup_pacing * rate(32 * self.mtu, self.rtt_value()) as f64) as u64
+    }
+    pub fn window(&self) -> u64 {
+        if self.phase == Phase::ProbeRtt {
+            4 * self.mtu
+        } else if self.recovery != Recovery::Off {
+            self.cwnd.min(self.recovery_window)
+        } else {
+            self.cwnd
+        }
+    }
+    pub fn mtu(&mut self, new_mtu: u16) {
+        let new = u64::from(new_mtu);
+        let old = self.mtu;
+        self.mtu = new;
+        self.cwnd = if self.cwnd == old * 4 {
+            4 * new
+        } else if self.cwnd == old * 32 {
+            32 * new
+        } else {
+            self.cwnd.clamp(new * 4, new * 20_000)
+        };
+        self.recovery_window = self.recovery_window.clamp(4 * new, 20_000 * new);
+    }
+    fn enter_probe_bw(&mut self, now: u64) {
+        let select = self.random.usize(0..10_000) % 7;
+        #[cfg(test)]
+        let select = self.draws.pop_front().unwrap_or(select);
+        self.cycle = if select == 0 { 0 } else { select + 1 };
+        self.phase = Phase::ProbeBw;
+        self.cwnd_gain = self.profile.tuning().bandwidth_window;
+        self.pacing_gain = PACING_CYCLE[self.cycle];
+        self.cycle_start = now;
+    }
+    fn cycle(&mut self, now: u64, prior: u64, flight: u64, lost: bool) {
+        let mut advance = now.saturating_sub(self.cycle_start) > self.rtt_value();
+        if self.pacing_gain > 1.0 && !lost && prior < self.target(self.pacing_gain) {
+            advance = false;
+        }
+        if self.pacing_gain < 1.0 && flight <= self.target(1.) {
+            advance = true;
+        }
+        if advance {
+            self.cycle = (self.cycle + 1) % PACING_CYCLE.len();
+            self.cycle_start = now;
+            if self.profile == Profile::Conservative
+                && self.pacing_gain < 1.0
+                && PACING_CYCLE[self.cycle] == 1.0
+                && flight > self.target(1.)
+            {
+                return;
+            }
+            self.pacing_gain = PACING_CYCLE[self.cycle];
+        }
+    }
+    fn update_recovery(&mut self, largest: u64, losses: bool, round_start: bool) {
+        if !self.full {
+            return;
+        }
+        if losses {
+            self.recovery_end = self.sampler.last_sent;
+        }
+        if self.recovery == Recovery::Off {
+            if losses {
+                self.recovery = Recovery::Conservation;
+                self.recovery_window = 0;
+                self.round_end = Some(self.sampler.last_sent);
+            }
+        } else if !losses && largest > self.recovery_end {
+            self.recovery = Recovery::Off;
+        } else if self.recovery == Recovery::Conservation && round_start {
+            self.recovery = Recovery::Growth;
+        }
+    }
+    fn recovery_budget(&mut self, flight: u64, acked: u64, lost: u64) {
+        if self.recovery == Recovery::Off {
+            return;
+        }
+        let minimum = (flight + acked).max(4 * self.mtu);
+        if self.recovery_window == 0 {
+            self.recovery_window = minimum;
+            return;
+        }
+        self.recovery_window = self.recovery_window.checked_sub(lost).unwrap_or(self.mtu);
+        if self.recovery == Recovery::Growth {
+            self.recovery_window += acked;
+        }
+        self.recovery_window = self.recovery_window.max(minimum);
+    }
+    fn update_rate(&mut self, lost: u64) {
+        if self.max_bw.best() == 0 {
+            return;
+        }
+        let target = (self.pacing_gain * self.max_bw.best() as f64) as u64;
+        if self.full {
+            self.pacing_bps = target;
+            return;
+        }
+        if self.pacing_bps == 0
+            && let Some(rtt) = self.transport_min_rtt
+        {
+            self.pacing_bps = rate(32 * self.mtu, rtt);
+            return;
+        }
+        if let Some(total) = &mut self.overshoot_loss {
+            *total += lost;
+            if self.pacing_bps > target
+                && *total > 0
+                && (self.saw_unlimited || *total > 32 * self.mtu)
+            {
+                self.pacing_bps = target.max(rate(32 * self.mtu, self.rtt_value()));
+                self.overshoot_loss = None;
+            }
+        }
+        self.pacing_bps = self.pacing_bps.max(target);
+    }
+    fn update_probe_rtt(&mut self, now: u64, flight: u64, round_start: bool, expired: bool) {
+        if expired && !self.from_idle && self.phase != Phase::ProbeRtt {
+            self.phase = Phase::ProbeRtt;
+            self.pacing_gain = 1.;
+            self.probe_exit = None;
+        }
+        self.from_idle = false;
+        if self.phase != Phase::ProbeRtt {
+            return;
+        }
+        self.sampler.limited_until = Some(self.sampler.last_sent);
+        if let Some(exit) = self.probe_exit {
+            self.probe_round |= round_start;
+            if now >= exit && self.probe_round {
+                if let Some((_, t)) = &mut self.min_rtt {
+                    *t = now;
+                }
+                if self.full {
+                    self.enter_probe_bw(now);
+                } else {
+                    self.phase = Phase::Startup;
+                    let tuning = self.profile.tuning();
+                    self.pacing_gain = tuning.startup_pacing;
+                    self.cwnd_gain = tuning.startup_window;
+                }
+            }
+        } else if flight < 4 * self.mtu + 1452 {
+            self.probe_exit = Some(now + NS / 5);
+            self.probe_round = false;
+        }
+    }
+    pub fn event(&mut self, now: u64, prior: u64, acks: &[(u64, u16)], losses: &[(u64, u16)]) {
+        let mut round_start = false;
+        if let Some(&(last, _)) = acks.last() {
+            if self.round_end.is_none_or(|end| last > end) {
+                round_start = true;
+                self.round += 1;
+                self.round_end = Some(self.sampler.last_sent);
+            }
+            self.update_recovery(last, !losses.is_empty(), round_start);
+        }
+        let delivery = self.sampler.delivered(
+            now,
+            acks,
+            losses,
+            self.max_bw.best(),
+            self.round,
+            self.profile == Profile::Conservative,
+        );
+        let completed: u64 = acks.iter().chain(losses).map(|(_, b)| u64::from(*b)).sum();
+        let flight = prior.saturating_sub(completed);
+        if let Some(limited) = delivery.last_limited {
+            self.last_limited = limited;
+            self.saw_unlimited |= !limited;
+        }
+        if delivery.acked != 0 && (!delivery.bw_limited || delivery.bandwidth > self.max_bw.best())
+        {
+            self.max_bw.observe(self.round, delivery.bandwidth, ());
+        }
+        let mut expired = false;
+        if let Some(rtt) = delivery.min_rtt {
+            expired = self
+                .min_rtt
+                .is_some_and(|(_, t)| now.saturating_sub(t) > 10 * NS);
+            if expired || self.min_rtt.is_none_or(|(old, _)| rtt < old) {
+                self.min_rtt = Some((rtt, now));
+            }
+        }
+        if !losses.is_empty() {
+            self.round_loss_events += 1;
+            self.round_bytes_lost += delivery.lost;
+        }
+        if self.phase == Phase::ProbeBw {
+            self.cycle(now, prior, flight, !losses.is_empty());
+        }
+        if round_start && !self.full && !self.last_limited {
+            if self.max_bw.best() >= (self.previous_bw as f64 * 1.25) as u64 {
+                self.previous_bw = self.max_bw.best();
+                self.plateau = 0;
+                if self.profile == Profile::Aggressive {
+                    self.sampler.heights = Window::default();
+                }
+            } else {
+                self.plateau += 1;
+                self.full = self.plateau >= self.profile.tuning().plateau_rounds
+                    || (self.round_loss_events >= 8
+                        && delivery.last_flight > 0
+                        && self.round_bytes_lost > (delivery.last_flight as f64 * 0.02) as u64);
+            }
+        }
+        if self.full && self.phase == Phase::Startup {
+            self.phase = Phase::Drain;
+            self.pacing_gain = 1. / self.profile.tuning().startup_pacing;
+        }
+        if self.phase == Phase::Drain && flight <= self.target(1.) {
+            self.enter_probe_bw(now);
+        }
+        self.update_probe_rtt(now, flight, round_start, expired);
+        self.update_rate(delivery.lost);
+        if self.phase != Phase::ProbeRtt {
+            let mut target = self.target(self.cwnd_gain);
+            if self.full {
+                target += self.sampler.heights.best();
+                self.cwnd = target.min(self.cwnd + delivery.acked);
+            } else {
+                if self.profile == Profile::Aggressive {
+                    target += delivery.extra_acked;
+                }
+                if self.cwnd < target || self.sampler.total_acked < self.mtu * 32 {
+                    self.cwnd += delivery.acked;
+                }
+            }
+            self.cwnd = self.cwnd.clamp(4 * self.mtu, 20_000 * self.mtu);
+        }
+        self.recovery_budget(flight, delivery.acked, delivery.lost);
+        if round_start {
+            self.round_loss_events = 0;
+            self.round_bytes_lost = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn sing_quic_reference_trace() {
+        let fixture: Value =
+            serde_json::from_slice(include_bytes!("../../tests/bbr_reference/trace.json")).unwrap();
+        for name in ["conservative", "standard", "aggressive"] {
+            let mut feedback =
+                crate::congestion::feedback::Feedback::new(Profile::parse(name).unwrap(), 1200);
+            feedback.sender.rtt(40_000_000);
+            feedback.sender.draws = fixture["draws"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_u64().unwrap() as usize)
+                .collect();
+            let mut acks = Vec::new();
+            let mut losses = Vec::new();
+            let mut expected = fixture["states"][name].as_array().unwrap().iter();
+            for (i, e) in fixture["steps"].as_array().unwrap().iter().enumerate() {
+                let v = |index: usize| e[index].as_u64().unwrap();
+                match e[0].as_str().unwrap() {
+                    "sent" => feedback.sent(v(1), v(3), v(4) as u16),
+                    "acked" => acks.push((v(1), v(2) as u16)),
+                    "lost" => losses.push((v(1), v(2) as u16)),
+                    "mtu" => feedback.sender.mtu(v(1) as u16),
+                    "app" => feedback.sender.app_limited(v(1)),
+                    "event" => {
+                        // Feed the adapter in htrio's actual callback order: ACK batch end,
+                        // loss detection for the same ACK, then the congestion-window query.
+                        let acked_bytes: u64 = acks.iter().map(|(_, n)| u64::from(*n)).sum();
+                        for (number, bytes) in acks.drain(..) {
+                            feedback.acked(v(1), number, bytes);
+                        }
+                        feedback.end_acks(v(1), v(2) - acked_bytes, false);
+                        for (number, bytes) in losses.drain(..) {
+                            feedback.lost(v(1), number, bytes);
+                        }
+                        feedback.finish();
+                    }
+                    "state" => {
+                        let s = &feedback.sender;
+                        let observed = [
+                            s.window(),
+                            s.pacing(),
+                            u64::from(s.phase == Phase::Startup),
+                            u64::from(s.recovery != Recovery::Off),
+                        ];
+                        assert_eq!(
+                            serde_json::json!(observed),
+                            *expected.next().unwrap(),
+                            "{name} step {i}, phase {:?}",
+                            s.phase
+                        );
+                    }
+                    _ => panic!("invalid fixture step"),
+                }
+            }
+            assert!(expected.next().is_none());
+        }
+    }
+}

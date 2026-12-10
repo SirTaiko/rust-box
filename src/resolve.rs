@@ -11,7 +11,6 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
-use tokio::net::{TcpStream, UdpSocket};
 
 #[derive(Clone)]
 pub(crate) struct Context {
@@ -21,6 +20,46 @@ pub(crate) struct Context {
     pub epoch: u64,
 }
 impl Context {
+    pub async fn direct_ips(&self, out: Option<&Outbound>, host: &str) -> io::Result<Vec<IpAddr>> {
+        if let Ok(ip) = host.parse() {
+            return Ok(vec![ip]);
+        }
+        let reference = out.and_then(|o| o.domain_resolver.as_ref()).or(self
+            .snapshot
+            .cfg
+            .route
+            .default_domain_resolver
+            .as_ref());
+        match (&self.snapshot.resolver, reference) {
+            (Some(dns), Some(r)) => {
+                dns.lookup_with_strategy(
+                    host,
+                    Some(r.tag()),
+                    self.mode,
+                    self.epoch,
+                    r.strategy(),
+                    self,
+                )
+                .await
+            }
+            _ => self.lookup(host, None).await,
+        }
+    }
+    pub fn endpoint_ips<'a>(
+        &'a self,
+        out: &'a Outbound,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>>
+    {
+        Box::pin(async move { self.direct_ips(Some(out), &out.server).await })
+    }
+    pub async fn endpoint_tcp(&self, out: &Outbound) -> io::Result<tokio::net::TcpStream> {
+        let ips = self.endpoint_ips(out).await?;
+        let peers: Vec<_> = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, out.server_port))
+            .collect();
+        self.snapshot.egress.tcp(&peers, out.tcp_options).await
+    }
     pub async fn lookup(&self, name: &str, server: Option<&str>) -> io::Result<Vec<IpAddr>> {
         if let Ok(ip) = name.parse() {
             return Ok(vec![ip]);
@@ -80,7 +119,38 @@ impl Context {
             s.write_all(&reply).await?;
         }
     }
+    pub(crate) async fn dial_tag(
+        &self,
+        target: &Target,
+        detour: Option<&str>,
+    ) -> io::Result<Stream> {
+        let out = self.selected_egress(detour, "tcp")?;
+        if let Some(out) = out.filter(|out| out.kind != "direct") {
+            return dial_proxy(self, out, target).await;
+        }
+        let peers = self
+            .direct_ips(out, &target.host)
+            .await?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, target.port))
+            .collect::<Vec<_>>();
+        Ok(Box::new(
+            self.snapshot
+                .egress
+                .tcp(&peers, out.map(|o| o.tcp_options).unwrap_or_default())
+                .await?,
+        ))
+    }
     fn egress(&self, detour: Option<&str>, network: &str) -> io::Result<Option<&Outbound>> {
+        Ok(self
+            .selected_egress(detour, network)?
+            .filter(|out| out.kind != "direct"))
+    }
+    fn selected_egress(
+        &self,
+        detour: Option<&str>,
+        network: &str,
+    ) -> io::Result<Option<&Outbound>> {
         let Some(mut tag) = detour else {
             return Ok(None);
         };
@@ -91,19 +161,23 @@ impl Context {
                 .get(tag)
                 .ok_or_else(|| invalid("unknown DNS detour"))?];
             match out.kind.as_str() {
-                "direct" => return Ok(None),
+                "direct" => return Ok(Some(out)),
                 "urltest" => {
                     let member = self.snapshot.groups[tag].choice(&self.snapshot, out, network)?;
                     tag = &cfg.outbounds[cfg.indices[&member]].tag;
                 }
                 "selector" => {
-                    tag = self.choices.get(tag).unwrap_or_else(|| {
-                        if out.default.is_empty() {
-                            &out.outbounds[0]
-                        } else {
-                            &out.default
-                        }
-                    })
+                    tag = self
+                        .choices
+                        .get(tag)
+                        .filter(|member| out.outbounds.contains(member))
+                        .unwrap_or_else(|| {
+                            if out.default.is_empty() {
+                                &out.outbounds[0]
+                            } else {
+                                &out.default
+                            }
+                        })
                 }
                 "block" => {
                     return Err(io::Error::new(
@@ -119,21 +193,21 @@ impl Context {
 }
 
 pub(crate) async fn dial_proxy(
-    snapshot: &Snapshot,
+    ctx: &Context,
     out: &Outbound,
     target: &Target,
 ) -> io::Result<Stream> {
     match out.kind.as_str() {
         "socks" => {
-            let s = TcpStream::connect((out.server.as_str(), out.server_port)).await?;
+            let s = ctx.endpoint_tcp(out).await?;
             Ok(Box::new(
                 crate::wire::socks_client(s, target, &out.username, &out.password).await?,
             ))
         }
-        "vless" => out.dial_vless(target, vless::Command::Tcp).await,
+        "vless" => out.dial_vless(ctx, target, vless::Command::Tcp).await,
         "hysteria2" => Ok(Box::new(
-            snapshot
-                .hy(out)
+            ctx.snapshot
+                .hy(ctx, out)
                 .await?
                 .open_tcp(&target.authority())
                 .await?,
@@ -142,12 +216,60 @@ pub(crate) async fn dial_proxy(
     }
 }
 impl DnsDial for Context {
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn refresh(&self, key: crate::dns::RequestKey) -> bool {
+        if self.snapshot.refresh_stop.is_cancelled() {
+            return false;
+        }
+        let ctx = self.clone();
+        self.snapshot.refresh_tasks.spawn(async move {
+            if let Some(resolver) = &ctx.snapshot.resolver {
+                tokio::select! {
+                    _=ctx.snapshot.refresh_stop.cancelled()=>{},
+                    _=resolver.refresh_wire(key,&ctx)=>{},
+                }
+            }
+        });
+        true
+    }
+    async fn physical_servers(
+        &self,
+        question: &str,
+        raw: bool,
+    ) -> io::Result<Option<Vec<crate::platform::NameServer>>> {
+        self.snapshot.egress.physical_dns(question, raw).await
+    }
+    fn bootstrap<'a>(
+        &'a self,
+        name: &'a str,
+        r: &'a crate::config::ResolverRef,
+    ) -> futures_util::future::BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+        Box::pin(async move {
+            let resolver = self
+                .snapshot
+                .resolver
+                .as_ref()
+                .ok_or_else(|| invalid("missing bootstrap DNS resolver"))?;
+            resolver
+                .lookup_with_strategy(
+                    name,
+                    Some(r.tag()),
+                    self.mode,
+                    self.epoch,
+                    r.strategy(),
+                    self,
+                )
+                .await
+        })
+    }
     async fn tcp(&self, destination: SocketAddr, detour: Option<&str>) -> io::Result<Stream> {
         match self.egress(detour, "tcp")? {
-            None => Ok(Box::new(TcpStream::connect(destination).await?)),
+            None => Ok(Box::new(self.snapshot.tcp(&[destination]).await?)),
             Some(out) => {
                 dial_proxy(
-                    &self.snapshot,
+                    self,
                     out,
                     &Target::new(&destination.ip().to_string(), destination.port())?,
                 )
@@ -163,22 +285,15 @@ impl DnsDial for Context {
     ) -> io::Result<Vec<u8>> {
         let dst = Target::new(&destination.ip().to_string(), destination.port())?;
         let Some(out) = self.egress(detour, "udp")? else {
-            let socket = UdpSocket::bind(if destination.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            })
-            .await?;
-            socket.connect(destination).await?;
-            socket.send(request).await?;
-            let mut buf = vec![0; 65535];
-            let n = socket.recv(&mut buf).await?;
-            buf.truncate(n);
-            return Ok(buf);
+            return self
+                .snapshot
+                .egress
+                .dns_datagram(destination, request)
+                .await;
         };
         match out.kind.as_str() {
             "vless" => {
-                let mut stream = out.dial_vless(&dst, vless::Command::Udp).await?;
+                let mut stream = out.dial_vless(self, &dst, vless::Command::Udp).await?;
                 if out.tls.reality.is_some() {
                     vless::reality::write_xudp(&mut stream, &dst.host, dst.port, request, true)
                         .await?;
@@ -196,7 +311,7 @@ impl DnsDial for Context {
                 }
             }
             "hysteria2" => {
-                let mut udp = self.snapshot.hy(out).await?.open_udp()?;
+                let mut udp = self.snapshot.hy(self, out).await?.open_udp()?;
                 udp.send(&dst.authority(), request)?;
                 let (source, reply) = udp.recv().await?;
                 if source.parse::<SocketAddr>().ok() != Some(destination) {

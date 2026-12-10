@@ -13,6 +13,7 @@ use crate::{Stream, UdpSession, deadline, invalid, transport, udp::Router, valid
 #[derive(Clone)]
 pub struct ServerConfig {
     transmit_bytes_per_second: u64,
+    bbr_profile: crate::BbrProfile,
     receive_bytes_per_second: u64,
     ignore_client_bandwidth: bool,
     crypto: quinn::ServerConfig,
@@ -44,11 +45,18 @@ impl ServerConfig {
         ));
         Ok(Self {
             transmit_bytes_per_second: 0,
+            bbr_profile: Default::default(),
             receive_bytes_per_second: 0,
             ignore_client_bandwidth: false,
             crypto,
             passwords: Arc::new(passwords),
         })
+    }
+
+    /// Select the adaptive sender used when the Hysteria bandwidth negotiation chooses BBR.
+    pub fn with_bbr_profile(mut self, name: &str) -> io::Result<Self> {
+        self.bbr_profile = crate::BbrProfile::parse(name)?;
+        Ok(self)
     }
 
     /// Configure sing-box maximum server transmit/receive rates and the client-bandwidth policy.
@@ -122,7 +130,7 @@ impl Server {
                         let sender = sender.clone();
                         let config = config.clone();
                         peers.spawn(async move {
-                            let rate = Arc::new(crate::congestion::Rate::default());
+                            let rate = Arc::new(crate::congestion::Rate::new(config.bbr_profile));
                             let mut quic = config.crypto.clone();
                             quic.transport = transport(rate.clone());
                             let connecting = conn.accept_with(Arc::new(quic)).map_err(io::Error::other)?;

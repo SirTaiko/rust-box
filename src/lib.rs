@@ -6,11 +6,22 @@ mod engine;
 mod http;
 mod json;
 mod meter;
+mod platform;
+mod process;
 mod proxy;
 mod resolve;
+mod route;
+mod ruleset;
+mod sniff;
+mod system_stack;
 mod tun;
 mod urltest;
 pub mod vless;
 mod wire;
 pub use config::{Config, ConfigError, MAX_CONFIG_BYTES, SCHEMA};
 pub use engine::{Apply, ConnectionInfo, Engine, Mode, Status};
+
+#[cfg(target_os = "linux")]
+pub use tun::adopt_linux_tun;
+/// Native TUN handle moved into the data plane by an embedding application.
+pub use tun_rs::AsyncDevice as TunDevice;

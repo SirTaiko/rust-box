@@ -26,7 +26,17 @@ pub(crate) async fn serve(
     tcp: TcpStream,
     cfg: &Server,
 ) -> io::Result<()> {
-    let mut tls = match timeout(DEADLINE, cfg.accept(tcp)).await?? {
+    let peer = Some(crate::process::Peer::tcp(
+        tcp.peer_addr()?,
+        tcp.local_addr()?,
+    ));
+    let mut tls = match timeout(DEADLINE, async {
+        let (host, port) = cfg.cover();
+        let cover = shared.cover_tcp(host, port).await?;
+        cfg.accept_with_cover(tcp, cover).await
+    })
+    .await??
+    {
         Accepted::Authenticated(t) => *t,
         Accepted::Fallback(mut client, mut cover) => {
             tokio::io::copy_bidirectional(&mut client, &mut cover).await?;
@@ -58,11 +68,15 @@ pub(crate) async fn serve(
     })
     .await??;
     if let Some(dst) = destination {
-        let flow = shared.flow(&inbound.tag, &dst, "tcp", None).await?;
+        let mut payload = crate::sniff::TcpSource::new(async {
+            super::respond(&mut tls).await?;
+            Ok(VisionStream::new(Carrier(tls), user, DEFAULT_VISION_SEED))
+        });
+        let flow = shared
+            .flow_with(&inbound.tag, &dst, "tcp", None, peer, &mut payload)
+            .await?;
         let outgoing = flow.open_tcp().await?;
-        super::respond(&mut tls).await?;
-        let stream = VisionStream::new(Carrier(tls), user, DEFAULT_VISION_SEED);
-        return flow.relay(stream, outgoing).await;
+        return flow.relay(payload.replay().await?, outgoing).await;
     }
     super::respond(&mut tls).await?;
     let (mut r, mut w) =
@@ -99,7 +113,7 @@ pub(crate) async fn serve(
         }
         Ok(())
     };
-    tokio::select! {r=up=>r,r=down=>r,_=dispatch(shared,&inbound.tag,recv,back)=>Ok(())}
+    tokio::select! {r=up=>r,r=down=>r,_=dispatch(shared,&inbound.tag,peer,recv,back)=>Ok(())}
 }
 
 async fn read_frame<S: AsyncRead + Unpin>(

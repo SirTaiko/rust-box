@@ -76,8 +76,19 @@ impl Server {
             ids: short_ids,
         })
     }
-    pub async fn accept(&self, mut client: TcpStream) -> io::Result<Accepted> {
-        let mut cover = TcpStream::connect((self.cover.0.as_str(), self.cover.1)).await?;
+    pub fn cover(&self) -> (&str, u16) {
+        (&self.cover.0, self.cover.1)
+    }
+    pub async fn accept(&self, client: TcpStream) -> io::Result<Accepted> {
+        let cover = TcpStream::connect(self.cover()).await?;
+        self.accept_with_cover(client, cover).await
+    }
+    /// Use the caller's egress policy for the independent TLS cover connection.
+    pub async fn accept_with_cover(
+        &self,
+        mut client: TcpStream,
+        mut cover: TcpStream,
+    ) -> io::Result<Accepted> {
         let mut raw = Vec::new();
         let mut msg = Vec::new();
         let mut acceptor = rustls::server::Acceptor::default();

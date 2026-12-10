@@ -40,5 +40,5 @@ async fn main() {
     shutil.copyfile(root / "Cargo.lock", directory / "Cargo.lock")
     subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], cwd=work, env=env,
                    stdout=subprocess.DEVNULL, check=True)
-    subprocess.run(["cargo", "run", "--offline", "--locked", "--quiet"], cwd=work, env=env, check=True)
+    subprocess.run(["cargo", "run", "--release", "--offline", "--locked", "--quiet"], cwd=work, env=env, check=True)
     print("Independent path dependency: listener ready and shutdown passed")

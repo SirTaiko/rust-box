@@ -187,3 +187,26 @@ async fn urltest_uses_measured_member_and_forwards_payload() {
         engine.shutdown().await;
     }).await.unwrap()
 }
+
+#[cfg(unix)]
+#[test]
+fn check_rejects_special_and_oversized_dns_ca_files() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("ca.pem");
+    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // mkfifo reads a valid, NUL-terminated path only during this call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let cfg = r#"{"dns":{"servers":[{"type":"tls","server":"127.0.0.1","tls":{"enabled":true,"certificate_path":"ca.pem"}}]}}"#;
+    assert_eq!(
+        Config::parse_at(cfg, dir.path()).err().unwrap().path,
+        "$/dns/servers/0/tls/certificate_path"
+    );
+    std::fs::remove_file(&fifo).unwrap();
+    let file = std::fs::File::create(fifo).unwrap();
+    file.set_len(1_048_577).unwrap();
+    assert_eq!(
+        Config::parse_at(cfg, dir.path()).err().unwrap().path,
+        "$/dns/servers/0/tls/certificate_path"
+    );
+}

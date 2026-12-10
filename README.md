@@ -2,7 +2,7 @@
 
 Нативное сетевое ядро на Rust. Приложение может встроить библиотеку в свой Tokio runtime или запустить самостоятельный CLI. Клиентскую и серверную роль задаёт один JSON с `inbounds`, `outbounds`, `dns` и `route`. Для сборки достаточно этого репозитория.
 
-На Linux с оригинальным SagerNet sing-box проверены **VLESS + REALITY + Vision** с профилями Chrome 133 и Firefox 148 и **Hysteria2**. Для каждого протокола проверены TCP и UDP, обе роли нового ядра и две версии независимого peer. Версии сравнения — 1.14.6 и 1.15.0-alpha.15. [VLESS](doc/vless.md) · [Hysteria2](doc/hysteria2.md)
+На Linux и Windows Server 2022 с оригинальным SagerNet sing-box проверены **VLESS + REALITY + Vision** с профилями Chrome 133 и Firefox 148 и **Hysteria2**. Для каждого протокола проверены TCP и UDP, обе роли нового ядра и две версии независимого peer. Версии сравнения — 1.14.6 и 1.15.0-alpha.15. [VLESS](doc/vless.md) · [Hysteria2](doc/hysteria2.md)
 
 ## Запуск
 
@@ -65,13 +65,13 @@ async fn run_service(json: &str) -> Result<(), Box<dyn std::error::Error>> {
 | Подсистема | Работающий объём |
 | --- | --- |
 | Локальные входы | SOCKS5 CONNECT и UDP ASSOCIATE, HTTP CONNECT и HTTP/1 forward proxy, mixed, пароль по списку пользователей. SOCKS5 outbound поддерживает TCP. |
-| Правила | Первое совпавшее завершающее действие, вход, режим Rule/Direct, домен и суффикс, CIDR, сеть, порт, инверсия, reject. Действие resolve передаёт полученные адреса следующим правилам. |
+| Правила | Упорядоченные route/resolve/reject и логические условия, process_name, домен, regex, суффикс, CIDR и IP-наборы GeoIP .srs. Sniff распознаёт DNS, HTTP, TLS и QUIC Initial. [Поведение и поддержанные варианты SRS](doc/routing.md) |
 | Выбор выхода | Selector, прерывание соединений по настройке. URLTest для конечных TCP-совместимых выходов делает HTTP(S) HEAD, учитывает интервал, допуск по задержке, простой и DNS каждой пробы. Rust API даёт результаты по выходам. |
 | DNS | UDP, TCP, DoT, DoH, системное разрешение адресов, hijack TCP/UDP DNS, постоянный IPv4 FakeIP и обратная подстановка домена. [Точные условия](doc/dns.md) |
-| TUN | smoltcp для TCP/UDP. На Linux проверены создание устройства, трафик, сохранение при reload и удаление. Поддержано ручное управление маршрутами с `auto_route: false`; CLI на Linux требует CAP_NET_ADMIN для создания устройства. На Windows используется Wintun с автоматическим именем. Поставка DLL и работа на реальном Windows-клиенте требуют отдельной проверки. |
+| TUN | Проверены Linux TUN и Windows Wintun, автоматические и ручные маршруты, исключения, системный DNS, строгая маршрутизация и очистка. Поддержаны стеки `smoltcp` и `system`. [Сетевая политика](doc/network-policy.md) · [Проверки Windows](doc/windows.md) |
 | Горячее применение | `apply_revision` сравнивает ожидаемую ревизию. Прежние потоки сохраняют снимок своего маршрута. Изменение listeners, TUN, идентичности FakeIP-хранилища или уровня логирования требует перезапуска. В Unix CLI перечитывает файл по SIGHUP. |
 
-Полный настольный профиль mVPN выходит за этот объём. Следующая работа включает системные DNS и автоматические маршруты с исключениями, правила по процессам, sniffing и SRS/GeoIP, три специальных BBR-профиля, корпоративный OpenConnect и внешний Zapret2. Интеграция с приложением — отдельный этап. [Матрица требований](doc/parity.md) · [Исходный документ](doc/native-vpn-core-codex-prompt.md)
+Совместимость относится к перечисленным полям и проверенным сценариям. Поддерживаются закреплённые профили Hysteria2 BBR и согласованная скорость Brutal. Интеграция с приложением, его управляющий API, OpenConnect и Zapret2 выделены в отдельные этапы. [Матрица требований](doc/parity.md) · [Исходный документ](doc/native-vpn-core-codex-prompt.md)
 
 ## Проверки
 
@@ -83,6 +83,8 @@ cargo test --locked --workspace
 cargo build --release --locked --bin mvpn-core
 python3 tests/check_consumer.py
 ```
+
+Для Windows предусмотрены [отдельные команды проверки Wintun и системной политики](doc/windows.md). Исходники и тесты Linux-помощника приведены в [описании TUN](doc/network-policy.md).
 
 Для межоперабельности нужен оригинальный исполняемый файл sing-box, Python 3.11+ и OpenSSL. Повторите команды для каждой версии. Тесты создают синтетические реквизиты и слушают только loopback. Тест TUN запускается в новом Linux network namespace.
 

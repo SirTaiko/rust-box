@@ -29,7 +29,50 @@ fn error(path: impl Into<String>, message: &'static str) -> ConfigError {
     }
 }
 
-fn one_many<'de, T, D>(de: D) -> Result<Vec<T>, D::Error>
+/// Check the opened handle as well as bounding the read. A concurrent rename
+/// replacing a regular path with a FIFO must not make validation wait for a writer.
+pub(crate) fn read_regular_file(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::{
+        fs::OpenOptions,
+        io::{self, Read},
+    };
+    fn invalid_file() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file within size limit",
+        )
+    }
+    let acceptable =
+        |metadata: std::fs::Metadata| metadata.is_file() && metadata.len() <= limit as u64;
+    if !acceptable(path.metadata()?) {
+        return Err(invalid_file());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    let len = meta.len();
+    if !acceptable(meta) {
+        return Err(invalid_file());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(invalid_file());
+    }
+    Ok(bytes)
+}
+pub(crate) fn read_pem(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(read_regular_file(path, 1_048_576)?)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 PEM file"))
+}
+
+pub(crate) fn one_many<'de, T, D>(de: D) -> Result<Vec<T>, D::Error>
 where
     T: DeserializeOwned,
     D: Deserializer<'de>,
@@ -103,27 +146,12 @@ impl Tls {
                         "choose inline PEM or file",
                     ));
                 }
-                let filename = base.join(file);
-                let bad_file = || {
+                let content = read_pem(&base.join(file)).map_err(|_| {
                     error(
                         format!("{path}/{field}_path"),
                         "cannot read PEM file within size limit",
                     )
-                };
-                if !filename
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() <= 1_048_576)
-                {
-                    return Err(bad_file());
-                }
-                use std::io::Read;
-                let mut content = String::new();
-                std::fs::File::open(filename)
-                    .and_then(|f| f.take(1_048_577).read_to_string(&mut content))
-                    .map_err(|_| bad_file())?;
-                if content.len() > 1_048_576 {
-                    return Err(bad_file());
-                }
+                })?;
                 inline.push(content);
             }
             if required && inline.is_empty() {
@@ -144,6 +172,28 @@ pub(crate) struct Inbound {
     pub listen: IpAddr,
     #[serde(default)]
     pub interface_name: String,
+    #[serde(default)]
+    pub stack: String,
+    #[serde(default)]
+    pub auto_route: bool,
+    #[serde(default)]
+    pub auto_redirect: bool,
+    #[serde(default)]
+    pub strict_route: bool,
+    #[serde(default)]
+    pub dns_mode: String,
+    #[serde(skip)]
+    pub hijack_by_port: bool,
+    #[serde(default, deserialize_with = "one_many")]
+    pub dns_address: Vec<IpAddr>,
+    #[serde(default, deserialize_with = "one_many")]
+    pub route_address: Vec<IpNet>,
+    #[serde(default, deserialize_with = "one_many")]
+    pub route_exclude_address: Vec<IpNet>,
+    #[serde(default)]
+    pub iproute2_rule_index: u32,
+    #[serde(default)]
+    pub iproute2_table_index: u32,
     #[serde(default, deserialize_with = "one_many")]
     pub address: Vec<IpNet>,
     #[serde(default = "tun_mtu")]
@@ -152,6 +202,8 @@ pub(crate) struct Inbound {
     pub listen_port: u16,
     #[serde(default)]
     pub up_mbps: u32,
+    #[serde(default)]
+    pub bbr_profile: String,
     #[serde(default)]
     pub down_mbps: u32,
     #[serde(default)]
@@ -173,14 +225,62 @@ impl Inbound {
     }
 }
 
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ResolverRef {
+    Tag(String),
+    Options {
+        server: String,
+        #[serde(default)]
+        strategy: String,
+    },
+}
+impl ResolverRef {
+    pub fn tag(&self) -> &str {
+        match self {
+            Self::Tag(s) => s,
+            Self::Options { server, .. } => server,
+        }
+    }
+    pub fn strategy(&self) -> Option<&str> {
+        match self {
+            Self::Options { strategy, .. } if !strategy.is_empty() => Some(strategy),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TcpOptions {
+    pub connect: std::time::Duration,
+    pub idle: std::time::Duration,
+    pub interval: std::time::Duration,
+}
+impl Default for TcpOptions {
+    fn default() -> Self {
+        use std::time::Duration as D;
+        Self {
+            connect: D::from_secs(5),
+            idle: D::from_secs(300),
+            interval: D::from_secs(75),
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct Outbound {
+    pub connect_timeout: String,
+    pub tcp_keep_alive: String,
+    pub tcp_keep_alive_interval: String,
+    #[serde(skip)]
+    pub tcp_options: TcpOptions,
     #[serde(rename = "type")]
     pub kind: String,
     pub tag: String,
     pub server: String,
     pub server_port: u16,
+    pub domain_resolver: Option<ResolverRef>,
     pub username: String,
     pub password: String,
     pub uuid: String,
@@ -190,6 +290,7 @@ pub(crate) struct Outbound {
     pub flow: String,
     pub down_mbps: u32,
     pub up_mbps: u32,
+    pub bbr_profile: String,
     pub outbounds: Vec<String>,
     pub default: String,
     pub interrupt_exist_connections: bool,
@@ -200,67 +301,15 @@ pub(crate) struct Outbound {
     pub probe_domain_resolvers: HashMap<String, crate::urltest::ProbeResolver>,
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(default)]
-pub(crate) struct Rule {
-    pub action: String,
-    pub server: String,
-    pub strategy: String,
-    pub outbound: String,
-    #[serde(deserialize_with = "one_many")]
-    pub inbound: Vec<String>,
-    #[serde(deserialize_with = "one_many")]
-    pub domain: Vec<String>,
-    #[serde(deserialize_with = "one_many")]
-    pub domain_suffix: Vec<String>,
-    #[serde(deserialize_with = "one_many")]
-    pub ip_cidr: Vec<String>,
-    #[serde(skip)]
-    pub prefixes: Vec<IpNet>,
-    #[serde(deserialize_with = "one_many")]
-    pub port: Vec<u16>,
-    #[serde(deserialize_with = "one_many")]
-    pub network: Vec<String>,
-    pub clash_mode: String,
-    pub invert: bool,
-}
-
-impl Rule {
-    pub fn matches(
-        &self,
-        inbound: &str,
-        host: &str,
-        port: u16,
-        network: &str,
-        mode: &str,
-        resolved: &[IpAddr],
-    ) -> bool {
-        let address: Option<IpAddr> = host.parse().ok();
-        let domain = host.trim_end_matches('.').to_ascii_lowercase();
-        let addr_match =
-            (self.domain.is_empty() && self.domain_suffix.is_empty() && self.prefixes.is_empty())
-                || address
-                    .iter()
-                    .chain(resolved)
-                    .any(|ip| self.prefixes.iter().any(|net| net.contains(ip)))
-                || (address.is_none()
-                    && (self.domain.contains(&domain)
-                        || self.domain_suffix.iter().any(|suffix| {
-                            let base = suffix.trim_start_matches('.');
-                            (domain == base && !suffix.starts_with('.'))
-                                || domain.strip_suffix(base).is_some_and(|s| s.ends_with('.'))
-                        })));
-        let matched = addr_match
-            && (self.inbound.is_empty() || self.inbound.iter().any(|v| v == inbound))
-            && (self.port.is_empty() || self.port.contains(&port))
-            && (self.network.is_empty() || self.network.iter().any(|n| n == network))
-            && (self.clash_mode.is_empty() || self.clash_mode == mode);
-        matched != self.invert
-    }
-}
+use crate::route::Rule;
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Route {
+    pub rule_set: Vec<crate::ruleset::Spec>,
+    #[serde(skip)]
+    cache_path: Option<PathBuf>,
+    pub default_domain_resolver: Option<ResolverRef>,
+    pub auto_detect_interface: bool,
     pub rules: Vec<Rule>,
     #[serde(rename = "final")]
     pub default: String,
@@ -268,6 +317,7 @@ pub(crate) struct Route {
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Log {
+    pub timestamp: bool,
     pub disabled: bool,
     pub level: String,
 }
@@ -343,6 +393,9 @@ impl Config {
         let mut input: Input = serde_path_to_error::deserialize(value)
             .map_err(|e| error(format!("$.{}", e.path()), "invalid typed field"))?;
         let cache = input.experimental.cache_file;
+        input.route.cache_path = cache
+            .enabled
+            .then(|| base.join(cache.path.as_deref().unwrap_or(Path::new("cache.db"))));
         if let Some(dns) = &mut input.dns {
             let path = (cache.enabled && cache.store_fakeip)
                 .then(|| base.join(cache.path.unwrap_or_else(|| PathBuf::from("cache.db"))));
@@ -360,6 +413,9 @@ impl Config {
         Ok(cfg)
     }
 
+    pub fn log_timestamp(&self) -> bool {
+        self.log.timestamp
+    }
     pub fn log_level(&self) -> &str {
         if self.log.disabled {
             "off"
@@ -373,6 +429,7 @@ impl Config {
     fn validate(&mut self, base: &Path) -> Result<(), ConfigError> {
         let mut inbound_tags = HashSet::new();
         let mut tun_names = HashSet::new();
+        let mut managed = false;
         let mut sockets = Vec::new();
         for (i, listener) in self.inbounds.iter_mut().enumerate() {
             let p = format!("$/inbounds/{i}");
@@ -387,13 +444,12 @@ impl Config {
                     listener.mtu = tun_mtu();
                 }
                 if !listener.interface_name.is_empty() {
-                    if cfg!(windows) {
-                        return Err(error(
-                            format!("{p}/interface_name"),
-                            "Windows TUN requires automatic adapter naming",
-                        ));
-                    }
-                    if !tun_names.insert(listener.interface_name.clone()) {
+                    let name = if cfg!(windows) {
+                        listener.interface_name.to_ascii_lowercase()
+                    } else {
+                        listener.interface_name.clone()
+                    };
+                    if !tun_names.insert(name) {
                         return Err(error(
                             format!("{p}/interface_name"),
                             "duplicate TUN interface name",
@@ -415,6 +471,137 @@ impl Config {
                     return Err(error(
                         format!("{p}/address"),
                         "expected interface prefix, at most one IPv4 address",
+                    ));
+                }
+                if listener.stack.is_empty() {
+                    listener.stack = "system".into();
+                }
+                if listener.stack == "system"
+                    && crate::system_stack::validate_addresses(&listener.address).is_err()
+                {
+                    return Err(error(
+                        format!("{p}/address"),
+                        "system TCP requires an unused on-link peer address for each family",
+                    ));
+                }
+                if listener.dns_mode.is_empty() {
+                    listener.dns_mode = if listener.auto_route {
+                        "hijack"
+                    } else {
+                        "disabled"
+                    }
+                    .into();
+                }
+                if listener.auto_route || listener.dns_mode != "disabled" {
+                    if managed {
+                        return Err(error(
+                            format!("{p}/type"),
+                            "only one managed TUN can own the OS network policy",
+                        ));
+                    }
+                    managed = true;
+                }
+                if listener.auto_redirect && !cfg!(target_os = "linux") {
+                    return Err(error(
+                        format!("{p}/auto_redirect"),
+                        "auto_redirect requires Linux",
+                    ));
+                }
+                if !listener.auto_route
+                    && (listener.auto_redirect
+                        || listener.strict_route
+                        || !listener.route_address.is_empty()
+                        || !listener.route_exclude_address.is_empty()
+                        || listener.iproute2_rule_index != 0
+                        || listener.iproute2_table_index != 0)
+                {
+                    return Err(error(
+                        format!("{p}/auto_route"),
+                        "route options require auto_route",
+                    ));
+                }
+                if listener.route_address.iter().any(|net| {
+                    !listener
+                        .address
+                        .iter()
+                        .any(|a| a.addr().is_ipv4() == net.addr().is_ipv4())
+                }) {
+                    return Err(error(
+                        format!("{p}/route_address"),
+                        "route family has no TUN address",
+                    ));
+                }
+                if !cfg!(target_os = "linux")
+                    && (listener.iproute2_table_index != 0 || listener.iproute2_rule_index != 0)
+                {
+                    return Err(error(
+                        format!("{p}/iproute2_table_index"),
+                        "Linux routing option on another OS",
+                    ));
+                }
+                if listener.iproute2_table_index == 0 {
+                    listener.iproute2_table_index = 2022;
+                }
+                if listener.iproute2_table_index <= 255 {
+                    return Err(error(
+                        format!("{p}/iproute2_table_index"),
+                        "reserved route table",
+                    ));
+                }
+                if listener.iproute2_rule_index == 0 {
+                    listener.iproute2_rule_index = 9000;
+                }
+                listener.hijack_by_port =
+                    listener.dns_mode == "hijack" && listener.dns_address.is_empty();
+                if listener.dns_mode == "disabled" && !listener.dns_address.is_empty() {
+                    return Err(error(
+                        format!("{p}/dns_address"),
+                        "DNS addresses require native or hijack mode",
+                    ));
+                }
+                if listener.dns_mode == "hijack" && self.dns.is_none() {
+                    return Err(error(
+                        format!("{p}/dns_mode"),
+                        "DNS hijacking requires a configured resolver",
+                    ));
+                }
+                if listener.dns_mode != "disabled" && listener.dns_address.is_empty() {
+                    for net in &listener.address {
+                        let next = match net.addr() {
+                            IpAddr::V4(ip) => {
+                                u32::from(ip).checked_add(1).map(|n| IpAddr::V4(n.into()))
+                            }
+                            IpAddr::V6(ip) => {
+                                u128::from(ip).checked_add(1).map(|n| IpAddr::V6(n.into()))
+                            }
+                        };
+                        if let Some(ip) = next.filter(|a| net.contains(a))
+                            && !listener
+                                .dns_address
+                                .iter()
+                                .any(|v| v.is_ipv4() == ip.is_ipv4())
+                        {
+                            listener.dns_address.push(ip);
+                        }
+                    }
+                    if listener.dns_address.is_empty() {
+                        return Err(error(
+                            format!("{p}/dns_address"),
+                            "no usable DNS address in TUN prefix",
+                        ));
+                    }
+                }
+                if listener.dns_address.iter().any(|ip| {
+                    ip.is_unspecified()
+                        || ip.is_multicast()
+                        || !listener
+                            .address
+                            .iter()
+                            .any(|a| a.addr().is_ipv4() == ip.is_ipv4())
+                }) {
+                    return Err(error(
+                        format!("{p}/dns_address"),
+                        "invalid TUN DNS address family or value",
                     ));
                 }
                 continue;
@@ -484,6 +671,32 @@ impl Config {
             if self.indices.insert(out.tag.clone(), i).is_some() {
                 return Err(error(format!("{p}/tag"), "duplicate outbound tag"));
             }
+            for (field, raw, dest) in [
+                (
+                    "connect_timeout",
+                    &out.connect_timeout,
+                    &mut out.tcp_options.connect,
+                ),
+                (
+                    "tcp_keep_alive",
+                    &out.tcp_keep_alive,
+                    &mut out.tcp_options.idle,
+                ),
+                (
+                    "tcp_keep_alive_interval",
+                    &out.tcp_keep_alive_interval,
+                    &mut out.tcp_options.interval,
+                ),
+            ] {
+                *dest = crate::urltest::duration(raw, *dest)
+                    .ok_or_else(|| error(format!("{p}/{field}"), "invalid socket duration"))?;
+                if field != "connect_timeout" && dest.as_secs() == 0 {
+                    return Err(error(
+                        format!("{p}/{field}"),
+                        "TCP keepalive requires at least one second",
+                    ));
+                }
+            }
             if !out.server.is_empty() && !crate::wire::valid_host(&out.server) {
                 return Err(error(format!("{p}/server"), "expected IP or hostname"));
             }
@@ -531,14 +744,33 @@ impl Config {
             }
         }
         if let Some(dns) = &mut self.dns {
+            dns.inherit_bootstrap(self.route.default_domain_resolver.as_ref());
             dns.validate(&self.indices, base)?;
-            for (i, out) in self.outbounds.iter().enumerate() {
-                if !out.server.is_empty() && out.server.parse::<IpAddr>().is_err() {
-                    return Err(error(
-                        format!("$/outbounds/{i}/server"),
-                        "an IP endpoint is required with explicit DNS until bootstrap is configured",
-                    ));
-                }
+        }
+        let check_resolver = |r: &ResolverRef, p: String| {
+            if self.dns.as_ref().is_some_and(|dns| dns.has_server(r.tag())) {
+                Ok(())
+            } else {
+                Err(error(p, "unknown DNS resolver"))
+            }
+        };
+        if let Some(r) = &self.route.default_domain_resolver {
+            check_resolver(r, "$/route/default_domain_resolver".into())?;
+        }
+        for (i, out) in self.outbounds.iter().enumerate() {
+            if let Some(r) = &out.domain_resolver {
+                check_resolver(r, format!("$/outbounds/{i}/domain_resolver"))?;
+            }
+            if !out.server.is_empty()
+                && out.server.parse::<IpAddr>().is_err()
+                && self.dns.is_some()
+                && out.domain_resolver.is_none()
+                && self.route.default_domain_resolver.is_none()
+            {
+                return Err(error(
+                    format!("$/outbounds/{i}/domain_resolver"),
+                    "hostname endpoint requires an explicit bootstrap DNS resolver",
+                ));
             }
         }
         for (i, out) in self.outbounds.iter().enumerate() {
@@ -593,6 +825,14 @@ impl Config {
         if !self.indices.contains_key(&self.route.default) {
             return Err(error("$/route/final", "unknown outbound"));
         }
+        let mut set_tags = HashSet::new();
+        for (i, spec) in self.route.rule_set.iter_mut().enumerate() {
+            let p = format!("$/route/rule_set/{i}");
+            if !set_tags.insert(spec.tag.clone()) {
+                return Err(error(format!("{p}/tag"), "duplicate rule-set tag"));
+            }
+            spec.validate(base, self.route.cache_path.as_deref(), &self.indices, &p)?;
+        }
         for (i, rule) in self.route.rules.iter_mut().enumerate() {
             let p = format!("$/route/rules/{i}");
             if rule.action != "resolve" && (!rule.server.is_empty() || !rule.strategy.is_empty()) {
@@ -612,7 +852,10 @@ impl Config {
             if matches!(rule.action.as_str(), "hijack-dns" | "resolve") && self.dns.is_none() {
                 return Err(error(format!("{p}/action"), "DNS configuration required"));
             }
-            if matches!(rule.action.as_str(), "reject" | "hijack-dns" | "resolve") {
+            if matches!(
+                rule.action.as_str(),
+                "reject" | "hijack-dns" | "resolve" | "sniff"
+            ) {
                 if !rule.outbound.is_empty() {
                     return Err(error(
                         format!("{p}/outbound"),
@@ -625,21 +868,10 @@ impl Config {
                     "unknown or missing outbound",
                 ));
             }
-            for (j, tag) in rule.inbound.iter().enumerate() {
-                if !inbound_tags.contains(tag) {
-                    return Err(error(format!("{p}/inbound/{j}"), "unknown inbound"));
-                }
-            }
-            for (j, cidr) in rule.ip_cidr.iter().enumerate() {
-                rule.prefixes.push(
-                    cidr.parse()
-                        .or_else(|_| cidr.parse::<IpAddr>().map(IpNet::from))
-                        .map_err(|_| error(format!("{p}/ip_cidr/{j}"), "invalid IP prefix"))?,
-                );
-            }
-            for domain in rule.domain.iter_mut().chain(rule.domain_suffix.iter_mut()) {
-                domain.make_ascii_lowercase();
-            }
+            rule.compile(&p, &inbound_tags, &set_tags)?;
+        }
+        if let Some(dns) = &self.dns {
+            dns.validate_paths(self)?;
         }
         Ok(())
     }

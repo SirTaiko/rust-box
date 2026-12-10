@@ -1,0 +1,239 @@
+//! Automatic TUN routing is owned by the listener. Every core-originated dial gets a
+//! bypass socket before connect; otherwise the first packet can enter the TUN again.
+use crate::{config::Inbound, wire::invalid};
+use ipnet::IpNet;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
+use tokio::net::{TcpSocket, TcpStream};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as os;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as os;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Egress {
+    tun: Option<u32>,
+    #[cfg(target_os = "linux")]
+    dns_link: u32,
+}
+/// Keep the OS link attached to the nameserver all the way through UDP and TCP.
+#[derive(Clone, Copy)]
+pub(crate) struct NameServer {
+    pub address: SocketAddr,
+    pub egress: Egress,
+}
+impl Egress {
+    pub fn tun(index: u32) -> Self {
+        Self {
+            tun: Some(index),
+            #[cfg(target_os = "linux")]
+            dns_link: 0,
+        }
+    }
+    pub fn managed(self) -> bool {
+        self.tun.is_some_and(|i| i != 0)
+    }
+    pub fn detected() -> Self {
+        Self::tun(0)
+    }
+    pub fn tcp_socket(self, peer: SocketAddr) -> io::Result<TcpSocket> {
+        let socket = self.create(peer, Type::STREAM, Protocol::TCP)?;
+        Ok(TcpSocket::from_std_stream(socket.into()))
+    }
+    fn create(self, peer: SocketAddr, kind: Type, proto: Protocol) -> io::Result<Socket> {
+        let socket = Socket::new(Domain::for_address(peer), kind, Some(proto))?;
+        socket.set_nonblocking(true)?;
+        #[cfg(target_os = "linux")]
+        if self.dns_link != 0 {
+            os::protect_dns_link(&socket, self.tun.unwrap_or(0), self.dns_link)?;
+            return Ok(socket);
+        }
+        if let Some(index) = self.tun {
+            os::protect(&socket, peer, index)?;
+        }
+        Ok(socket)
+    }
+    pub fn udp(self, peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
+        let socket = self.create(peer, Type::DGRAM, Protocol::UDP)?;
+        let local = if peer.is_ipv4() {
+            IpAddr::from(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::from(Ipv6Addr::UNSPECIFIED)
+        };
+        socket.bind(&SocketAddr::new(local, 0).into())?;
+        Ok(socket.into())
+    }
+    pub async fn tcp(
+        self,
+        peers: &[SocketAddr],
+        opts: crate::config::TcpOptions,
+    ) -> io::Result<TcpStream> {
+        tokio::time::timeout(opts.connect, async {
+            let mut last = invalid("no reachable TCP address");
+            for &peer in peers {
+                let socket = match self.tcp_socket(peer) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
+                };
+                let keep = socket2::TcpKeepalive::new()
+                    .with_time(opts.idle)
+                    .with_interval(opts.interval);
+                socket2::SockRef::from(&socket).set_tcp_keepalive(&keep)?;
+                match socket.connect(peer).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
+        })
+        .await?
+    }
+    pub async fn dns_datagram(
+        self,
+        destination: SocketAddr,
+        request: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        let socket = tokio::net::UdpSocket::from_std(self.udp(destination)?)?;
+        socket.connect(destination).await?;
+        socket.send(request).await?;
+        let mut reply = vec![0; 65535];
+        let n = socket.recv(&mut reply).await?;
+        reply.truncate(n);
+        Ok(reply)
+    }
+    pub async fn physical_dns(
+        self,
+        question: &str,
+        raw: bool,
+    ) -> io::Result<Option<Vec<NameServer>>> {
+        let index = self.tun.unwrap_or(0);
+        if index == 0 && !raw {
+            return Ok(None);
+        }
+        let question = question.to_owned();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            {
+                Ok(os::physical_dns(index, &question)?
+                    .into_iter()
+                    .map(|(link, ip)| {
+                        let mut address = SocketAddr::new(ip, 53);
+                        if let SocketAddr::V6(v6) = &mut address
+                            && v6.ip().is_unicast_link_local()
+                        {
+                            v6.set_scope_id(link);
+                        }
+                        NameServer {
+                            address,
+                            egress: Self {
+                                dns_link: link,
+                                ..self
+                            },
+                        }
+                    })
+                    .collect())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = question;
+                Ok(os::physical_dns(index)?
+                    .into_iter()
+                    .map(|ip| NameServer {
+                        address: SocketAddr::new(ip, 53),
+                        egress: self,
+                    })
+                    .collect())
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map(Some)
+    }
+}
+pub(crate) type Routes = os::Routes;
+#[cfg(windows)]
+pub(crate) use windows::{TcpIngress, rename_interface};
+pub(super) async fn redirect(
+    routes: Option<&Routes>,
+    owner: &std::sync::Arc<crate::engine::Shared>,
+    tag: &str,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(r) = routes.and_then(|r| r.redirect.as_ref()) {
+        return r.run(owner, tag).await;
+    }
+    let _ = (routes, owner, tag);
+    std::future::pending().await
+}
+
+pub(super) fn captured_prefixes(inbound: &Inbound) -> io::Result<Vec<IpNet>> {
+    let v4 = inbound.address.iter().any(|a| a.addr().is_ipv4());
+    let v6 = inbound.address.iter().any(|a| a.addr().is_ipv6());
+    let mut includes = inbound.route_address.clone();
+    if includes.is_empty() {
+        if v4 {
+            includes.push(IpNet::new(Ipv4Addr::UNSPECIFIED.into(), 0).unwrap());
+        }
+        if v6 {
+            includes.push(IpNet::new(Ipv6Addr::UNSPECIFIED.into(), 0).unwrap());
+        }
+    }
+    let mut work = IpNet::aggregate(&includes);
+    let excludes = IpNet::aggregate(&inbound.route_exclude_address);
+    let mut result = Vec::new();
+    while let Some(net) = work.pop() {
+        if excludes.iter().any(|e| e.contains(&net)) {
+            continue;
+        }
+        if excludes.iter().any(|e| net.contains(e)) {
+            let children = net
+                .subnets(net.prefix_len() + 1)
+                .map_err(|_| invalid("invalid route prefix"))?;
+            work.extend(children);
+        } else {
+            result.push(net);
+        }
+        if result.len() + work.len() > 32768 {
+            return Err(invalid("too many generated TUN routes"));
+        }
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod os {
+    use super::*;
+    pub(crate) struct Routes;
+    impl Routes {
+        pub fn install(_: &Inbound, _: &tun_rs::AsyncDevice) -> io::Result<Self> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "automatic TUN routing not supported on this OS",
+            ))
+        }
+    }
+    pub(super) fn protect(_: &Socket, _: SocketAddr, _: u32) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "socket protection not supported",
+        ))
+    }
+    pub(super) fn physical_dns(_: u32) -> io::Result<Vec<IpAddr>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "system DNS not supported",
+        ))
+    }
+}

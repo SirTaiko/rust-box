@@ -58,13 +58,16 @@ async fn command() -> Result<(), Box<dyn std::error::Error>> {
                 .parse::<tracing::level_filters::LevelFilter>()?;
             use tracing_subscriber::{Layer as _, prelude::*};
             let filter = tracing_subscriber::filter::Targets::new().with_target("mvpn_core", level);
-            tracing_subscriber::registry()
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .with_writer(std::io::stderr)
-                        .with_filter(filter),
-                )
-                .init();
+            let output = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+            if cfg.log_timestamp() {
+                tracing_subscriber::registry()
+                    .with(output.with_filter(filter))
+                    .init();
+            } else {
+                tracing_subscriber::registry()
+                    .with(output.without_time().with_filter(filter))
+                    .init();
+            }
             let engine = Engine::start(cfg).await?;
             tracing::info!(listeners = engine.listeners().len(), "proxy ready");
             #[cfg(unix)]
@@ -88,7 +91,17 @@ async fn command() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let mut interrupt = tokio::signal::windows::ctrl_c()?;
+                let mut control_break = tokio::signal::windows::ctrl_break()?;
+                tokio::select! {
+                    _ = engine.wait_stopped() => return Err("engine stopped unexpectedly".into()),
+                    _ = interrupt.recv() => {},
+                    _ = control_break.recv() => {},
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             tokio::select! {_=engine.wait_stopped()=>return Err("engine stopped unexpectedly".into()),result=tokio::signal::ctrl_c()=>result?};
             engine.shutdown().await;
         }

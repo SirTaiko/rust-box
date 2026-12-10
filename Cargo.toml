@@ -12,6 +12,14 @@ publish = false
 description = "Embeddable network proxy engine"
 
 [dependencies]
+etherparse = "0.16.1"
+async-trait = "0.1"
+httparse = "1"
+flate2 = "1"
+sha2 = "0.11"
+tempfile = "3"
+netconfig-rs = "0.1.7"
+socket2 = { version = "0.6", features = ["all"] }
 regex = "1"
 rusqlite = { version = "0.39", features = ["bundled"] }
 mvpn-reality-server = {path = "crates/reality-server"}
@@ -44,6 +52,17 @@ xray-routing = { git = "https://github.com/aimalygin/xray-rust", rev = "3d9adae8
 xray-proxy = { git = "https://github.com/aimalygin/xray-rust", rev = "3d9adae86f922327db5b12ca03f57125a62eab63" }
 xray-transport = { git = "https://github.com/aimalygin/xray-rust", rev = "3d9adae86f922327db5b12ca03f57125a62eab63" }
 serde_path_to_error = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-sys = "0.8"
+netlink-packet-core = "0.9"
+netlink-packet-route = "0.33"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_System_Rpc", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+netstat2 = "0.11.2"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }

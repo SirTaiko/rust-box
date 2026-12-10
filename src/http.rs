@@ -25,10 +25,17 @@ pub(crate) async fn serve(
     inbound: Arc<Inbound>,
     tcp: TcpStream,
 ) -> io::Result<()> {
+    let peer = crate::process::Peer::tcp(tcp.peer_addr()?, tcp.local_addr()?);
     let service = service_fn(move |req| {
         let shared = shared.clone();
         let inbound = inbound.clone();
-        async move { Ok::<_, Infallible>(handle(shared, inbound, req).await.unwrap_or_else(response)) }
+        async move {
+            Ok::<_, Infallible>(
+                handle(shared, inbound, peer, req)
+                    .await
+                    .unwrap_or_else(response),
+            )
+        }
     });
     hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -67,6 +74,7 @@ fn strip_hop_headers(headers: &mut header::HeaderMap) {
 async fn handle(
     shared: Arc<Shared>,
     inbound: Arc<Inbound>,
+    peer: crate::process::Peer,
     mut req: Request<Incoming>,
 ) -> Result<Response<Body>, StatusCode> {
     if !crate::proxy::basic_auth(
@@ -99,18 +107,57 @@ async fn handle(
     };
     let dst = Target::new(authority.host().trim_matches(['[', ']']), port)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if tunnel {
+        let upgrade = hyper::upgrade::on(&mut req);
+        let (ready, opened) = tokio::sync::oneshot::channel();
+        let owner = shared.clone();
+        shared.tasks.spawn(async move {
+            let mut ready = Some(ready);
+            let mut source = crate::sniff::TcpSource::new(async {
+                let _ = ready.take().unwrap().send(StatusCode::OK);
+                let io = timeout(DEADLINE, upgrade)
+                    .await?
+                    .map_err(io::Error::other)?;
+                Ok(TokioIo::new(io))
+            });
+            let result = async {
+                let flow = owner
+                    .flow_with(&inbound.tag, &dst, "tcp", None, Some(peer), &mut source)
+                    .await
+                    .map_err(|_| StatusCode::FORBIDDEN)?;
+                let stream = flow.open_tcp().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+                Ok::<_, StatusCode>((flow, stream))
+            }
+            .await;
+            match result {
+                Ok((flow, stream)) => {
+                    if let Ok(socket) = source.replay().await {
+                        let _ = flow.relay(socket, stream).await;
+                    }
+                }
+                Err(status) => {
+                    drop(source);
+                    if let Some(tx) = ready {
+                        let _ = tx.send(status);
+                    }
+                }
+            }
+        });
+        return Ok(response(opened.await.map_err(|_| StatusCode::BAD_GATEWAY)?));
+    }
+    let mut source = crate::sniff::Found {
+        protocol: "http",
+        domain: dst
+            .host
+            .parse::<std::net::IpAddr>()
+            .is_err()
+            .then(|| dst.host.clone()),
+    };
     let flow = shared
-        .flow(&inbound.tag, &dst, "tcp", None)
+        .flow_with(&inbound.tag, &dst, "tcp", None, Some(peer), &mut source)
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let stream = flow.open_tcp().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if tunnel {
-        let upgrade = hyper::upgrade::on(&mut req);
-        shared.tasks.spawn(async move{
-            tokio::select!{_=flow.cancel.cancelled()=>{},r=timeout(DEADLINE,upgrade)=>if let Ok(Ok(socket))=r{let _=flow.relay(TokioIo::new(socket),stream).await;}}
-        });
-        return Ok(response(StatusCode::OK));
-    }
     let uri = req
         .uri()
         .path_and_query()

@@ -1,6 +1,8 @@
 //! DNS transports have explicit egress. Selection and cache entries belong to
 //! one configuration snapshot and never fall back to the OS resolver.
+mod cache;
 mod fakeip;
+pub(crate) use cache::RequestKey;
 mod transport;
 use hickory_proto::rr::{Record, rdata::A};
 use ipnet::Ipv4Net;
@@ -12,7 +14,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
@@ -24,6 +26,26 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use crate::{config::ConfigError, engine::Stream, wire::invalid};
 
 pub(crate) trait DnsDial: Sync {
+    fn epoch(&self) -> u64 {
+        0
+    }
+    fn refresh(&self, _key: RequestKey) -> bool {
+        false
+    }
+    fn physical_servers(
+        &self,
+        _question: &str,
+        _raw: bool,
+    ) -> impl Future<Output = io::Result<Option<Vec<crate::platform::NameServer>>>> + Send {
+        async { Ok(None) }
+    }
+    fn bootstrap<'a>(
+        &'a self,
+        _name: &'a str,
+        _reference: &'a crate::config::ResolverRef,
+    ) -> futures_util::future::BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+        Box::pin(async { Err(invalid("DNS bootstrap unavailable")) })
+    }
     fn tcp<'a>(
         &'a self,
         destination: SocketAddr,
@@ -37,10 +59,21 @@ pub(crate) trait DnsDial: Sync {
     ) -> impl Future<Output = io::Result<Vec<u8>>> + Send + 'a;
 }
 
+#[derive(Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+struct Optimistic {
+    enabled: bool,
+    timeout: String,
+}
+
 #[derive(Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct DnsConfig {
+    optimistic: Optimistic,
+    #[serde(skip)]
+    stale_window: Duration,
     servers: Vec<Server>,
+    direct_mode_server: String,
     rules: Vec<DnsRule>,
     #[serde(rename = "final")]
     default: String,
@@ -56,8 +89,10 @@ struct Server {
     kind: String,
     #[serde(default)]
     tag: String,
-    #[serde(default = "unspecified")]
-    server: IpAddr,
+    #[serde(default)]
+    server: String,
+    #[serde(default)]
+    domain_resolver: Option<crate::config::ResolverRef>,
     #[serde(default)]
     inet4_range: Option<Ipv4Net>,
     #[serde(default)]
@@ -68,9 +103,6 @@ struct Server {
     tls: DnsTls,
     #[serde(default = "default_path")]
     path: String,
-}
-fn unspecified() -> IpAddr {
-    std::net::Ipv4Addr::UNSPECIFIED.into()
 }
 fn default_path() -> String {
     "/dns-query".to_owned()
@@ -129,11 +161,137 @@ fn config_error(path: String, message: &'static str) -> ConfigError {
     ConfigError { path, message }
 }
 impl DnsConfig {
+    pub fn system() -> Self {
+        Self {
+            default: "local".into(),
+            servers: vec![Server {
+                kind: "local".into(),
+                tag: "local".into(),
+                server: String::new(),
+                domain_resolver: None,
+                inet4_range: None,
+                server_port: 53,
+                detour: String::new(),
+                tls: Default::default(),
+                path: default_path(),
+            }],
+            ..Self::default()
+        }
+    }
     pub(crate) fn has_server(&self, tag: &str) -> bool {
         self.servers.iter().any(|s| s.tag == tag)
     }
     pub(crate) fn configure_cache(&mut self, path: Option<PathBuf>) {
         self.cache_path = path;
+    }
+    pub(crate) fn validate_paths(&self, cfg: &crate::Config) -> Result<(), ConfigError> {
+        let n = cfg.outbounds.len();
+        let server_index: HashMap<_, _> = self
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.tag.as_str(), i + n))
+            .collect();
+        if !self.direct_mode_server.is_empty() && !self.has_server(&self.direct_mode_server) {
+            return Err(config_error(
+                "$/dns/direct_mode_server".into(),
+                "unknown Direct mode DNS server",
+            ));
+        }
+        for direct in [false, true] {
+            let mut edges = vec![Vec::<usize>::new(); n + self.servers.len()];
+            let resolve =
+                |r: &crate::config::ResolverRef, p: String| -> Result<usize, ConfigError> {
+                    let specified = server_index
+                        .get(r.tag())
+                        .copied()
+                        .ok_or_else(|| config_error(p, "unknown bootstrap DNS server"))?;
+                    Ok(if direct && !self.direct_mode_server.is_empty() {
+                        server_index[self.direct_mode_server.as_str()]
+                    } else {
+                        specified
+                    })
+                };
+            for (i, o) in cfg.outbounds.iter().enumerate() {
+                for member in &o.outbounds {
+                    edges[i].push(cfg.indices[member]);
+                }
+                if !o.server.is_empty()
+                    && o.server.parse::<IpAddr>().is_err()
+                    && let Some(r) = o
+                        .domain_resolver
+                        .as_ref()
+                        .or(cfg.route.default_domain_resolver.as_ref())
+                {
+                    edges[i].push(resolve(r, format!("$/outbounds/{i}/domain_resolver"))?);
+                }
+            }
+            for (i, s) in self.servers.iter().enumerate() {
+                if !s.detour.is_empty() {
+                    edges[i + n].push(cfg.indices[&s.detour]);
+                }
+                if let Some(r) = s.domain_resolver.as_ref() {
+                    resolve(r, format!("$/dns/servers/{i}/domain_resolver"))?;
+                }
+                if !s.server.is_empty() && s.server.parse::<IpAddr>().is_err() {
+                    let r = s
+                        .domain_resolver
+                        .as_ref()
+                        .or(cfg.route.default_domain_resolver.as_ref())
+                        .ok_or_else(|| {
+                            config_error(
+                                format!("$/dns/servers/{i}/domain_resolver"),
+                                "DNS server hostname requires a bootstrap resolver",
+                            )
+                        })?;
+                    edges[i + n].push(resolve(r, format!("$/dns/servers/{i}/domain_resolver"))?);
+                }
+            }
+            // Iterative DFS also covers every selectable alternative in a detour.
+            let mut marks = vec![0; edges.len()];
+            for start in 0..edges.len() {
+                if marks[start] != 0 {
+                    continue;
+                }
+                let mut stack = vec![(start, 0)];
+                marks[start] = 1;
+                while let Some((node, idx)) = stack.last_mut() {
+                    if *idx == edges[*node].len() {
+                        marks[*node] = 2;
+                        stack.pop();
+                        continue;
+                    }
+                    let next = edges[*node][*idx];
+                    *idx += 1;
+                    match marks[next] {
+                        0 => {
+                            marks[next] = 1;
+                            stack.push((next, 0));
+                        }
+                        1 => {
+                            let path = if *node < n {
+                                format!("$/outbounds/{node}")
+                            } else {
+                                format!("$/dns/servers/{}", *node - n)
+                            };
+                            return Err(config_error(path, "DNS bootstrap/detour cycle"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn inherit_bootstrap(&mut self, default: Option<&crate::config::ResolverRef>) {
+        for s in &mut self.servers {
+            if !s.server.is_empty()
+                && s.server.parse::<IpAddr>().is_err()
+                && s.domain_resolver.is_none()
+            {
+                s.domain_resolver = default.cloned();
+            }
+        }
     }
     pub(crate) fn fake_identity(&self) -> Option<(Ipv4Net, &Path)> {
         Some((
@@ -147,6 +305,22 @@ impl DnsConfig {
         outbounds: &HashMap<String, usize>,
         base: &Path,
     ) -> Result<(), ConfigError> {
+        if self.disable_cache && self.optimistic.enabled {
+            return Err(config_error(
+                "$/dns/optimistic/enabled".into(),
+                "optimistic conflicts with disable_cache",
+            ));
+        }
+        let window =
+            crate::urltest::duration(&self.optimistic.timeout, Duration::from_secs(3 * 86400))
+                .ok_or_else(|| {
+                    config_error("$/dns/optimistic/timeout".into(), "invalid cache duration")
+                })?;
+        self.stale_window = if self.optimistic.enabled {
+            window
+        } else {
+            Duration::ZERO
+        };
         let mut tags = HashSet::new();
         let mut fake = false;
         for (i, s) in self.servers.iter_mut().enumerate() {
@@ -183,6 +357,12 @@ impl DnsConfig {
                 }
                 continue;
             }
+            if s.kind != "local" && !crate::wire::valid_host(&s.server) {
+                return Err(config_error(
+                    format!("{p}/server"),
+                    "invalid DNS transport host",
+                ));
+            }
             if !s.detour.is_empty() && !outbounds.contains_key(&s.detour) {
                 return Err(config_error(format!("{p}/detour"), "unknown DNS outbound"));
             }
@@ -207,22 +387,12 @@ impl DnsConfig {
                             "choose either inline CA or certificate path",
                         ));
                     }
-                    let mut pem = String::new();
-                    use std::io::Read;
-                    std::fs::File::open(base.join(path))
-                        .and_then(|f| f.take(1_048_577).read_to_string(&mut pem))
-                        .map_err(|_| {
-                            config_error(
-                                format!("{p}/tls/certificate_path"),
-                                "cannot read DNS CA file",
-                            )
-                        })?;
-                    if pem.len() > 1_048_576 {
-                        return Err(config_error(
+                    let pem = crate::config::read_pem(&base.join(path)).map_err(|_| {
+                        config_error(
                             format!("{p}/tls/certificate_path"),
-                            "DNS CA file exceeds size limit",
-                        ));
-                    }
+                            "cannot read DNS CA file within size limit",
+                        )
+                    })?;
                     s.tls.certificate.push(pem);
                 }
                 s.tls.client(s.kind == "https").map_err(|_| {
@@ -359,15 +529,10 @@ struct CacheKey {
     server: usize,
     epoch: u64,
 }
-struct Entry {
-    addresses: Vec<IpAddr>,
-    expires: Instant,
-}
-
 pub(crate) struct Resolver {
     config: DnsConfig,
     fake: Option<Arc<fakeip::FakeIp>>,
-    cache: Mutex<HashMap<CacheKey, Entry>>,
+    cache: Mutex<cache::WireCache>,
 }
 impl Resolver {
     pub(crate) fn new(config: DnsConfig) -> io::Result<Self> {
@@ -396,7 +561,12 @@ impl Resolver {
         inbound_dns: bool,
     ) -> io::Result<Option<usize>> {
         let cfg = &self.config;
-        let mut tag = explicit;
+        let mut tag =
+            if explicit.is_some() && mode == "Direct" && !cfg.direct_mode_server.is_empty() {
+                Some(cfg.direct_mode_server.as_str())
+            } else {
+                explicit
+            };
         if tag.is_none() {
             for rule in &cfg.rules {
                 if !rule.matches(name, mode, ty) {
@@ -528,8 +698,7 @@ impl Resolver {
         if packet.len() > 65535 {
             return Err(invalid("oversize DNS request"));
         }
-        let mut request =
-            Message::from_vec(packet).map_err(|_| invalid("malformed DNS request"))?;
+        let request = Message::from_vec(packet).map_err(|_| invalid("malformed DNS request"))?;
         let [q] = request.queries() else {
             return Err(invalid("DNS requires exactly one question"));
         };
@@ -556,8 +725,7 @@ impl Resolver {
         let filtered = (self.config.strategy == "ipv4_only" && ty == RecordType::AAAA)
             || (self.config.strategy == "ipv6_only" && ty == RecordType::A);
         if !filtered && let Some(server) = self.select(&name, ty, None, mode, true)? {
-            let server = &self.config.servers[server];
-            if server.kind == "fakeip" {
+            if self.config.servers[server].kind == "fakeip" {
                 if ty == RecordType::A {
                     if !crate::wire::valid_host(&name) {
                         return Err(invalid("invalid FakeIP domain"));
@@ -578,25 +746,35 @@ impl Resolver {
                     return Err(invalid("FakeIP supports address queries only"));
                 }
             } else {
-                let id = getrandom::u32()
-                    .map_err(|_| io::Error::other("DNS query ID unavailable"))?
-                    as u16;
-                let original_id = request.id();
-                request.set_id(id);
-                let packet = request
-                    .to_vec()
-                    .map_err(|_| invalid("cannot encode DNS query"))?;
-                reply = tokio::time::timeout(Duration::from_secs(8), async {
-                    let mut reply = server.exchange(dial, &packet, false).await?;
-                    check_envelope(&reply, id, &q)?;
-                    if reply.truncated() && server.kind == "udp" {
-                        reply = server.exchange(dial, &packet, true).await?;
-                        check_envelope(&reply, id, &q)?;
+                reply = self
+                    .cached_query(&request, server, dial.epoch(), dial)
+                    .await?;
+            }
+        }
+        if ty == RecordType::HTTPS {
+            use hickory_proto::rr::rdata::{SVCB, svcb::SvcParamKey};
+            let excluded = match self.config.strategy.as_str() {
+                "ipv4_only" => Some(SvcParamKey::Ipv6Hint),
+                "ipv6_only" => Some(SvcParamKey::Ipv4Hint),
+                _ => None,
+            };
+            if let Some(excluded) = excluded {
+                for rr in reply.answers_mut() {
+                    if let RData::HTTPS(record) = rr.data_mut() {
+                        let params = record
+                            .0
+                            .svc_params()
+                            .iter()
+                            .filter(|(k, _)| *k != excluded)
+                            .cloned()
+                            .collect();
+                        record.0 = SVCB::new(
+                            record.0.svc_priority(),
+                            record.0.target_name().clone(),
+                            params,
+                        );
                     }
-                    Ok::<_, io::Error>(reply)
-                })
-                .await??;
-                reply.set_id(original_id);
+                }
             }
         }
         let wire = reply
@@ -611,72 +789,27 @@ impl Resolver {
         Ok(wire)
     }
     async fn family(&self, key: CacheKey, dial: &impl DnsDial) -> io::Result<Vec<IpAddr>> {
-        let now = Instant::now();
-        if !self.config.disable_cache
-            && let Some(entry) = self
-                .cache
-                .lock()
-                .unwrap()
-                .get(&key)
-                .filter(|e| e.expires > now)
-        {
-            return Ok(entry.addresses.clone());
-        }
-        let (addresses, ttl) = tokio::time::timeout(
-            Duration::from_secs(8),
-            query(&self.config.servers[key.server], &key.name, key.ty, dial),
-        )
-        .await??;
-        if !self.config.disable_cache && ttl > 0 && !addresses.is_empty() {
-            let mut cache = self.cache.lock().unwrap();
-            if cache.len() >= 1024 {
-                cache.retain(|_, entry| entry.expires > now);
-                if cache.len() >= 1024
-                    && let Some(old) = cache
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.expires)
-                        .map(|(k, _)| k.clone())
-                {
-                    cache.remove(&old);
-                }
-            }
-            cache.insert(
-                key,
-                Entry {
-                    addresses: addresses.clone(),
-                    expires: now + Duration::from_secs(u64::from(ttl)),
-                },
-            );
-        }
+        let (addresses, _) = query(self, &key, dial).await?;
         Ok(addresses)
     }
 }
 async fn query(
-    server: &Server,
-    start: &Name,
-    ty: RecordType,
+    resolver: &Resolver,
+    key: &CacheKey,
     dial: &impl DnsDial,
 ) -> io::Result<(Vec<IpAddr>, u32)> {
+    let start = &key.name;
+    let ty = key.ty;
     let mut name = start.clone();
     let mut seen = HashSet::new();
     let mut ttl = u32::MAX;
     loop {
         let q = Query::query(name.clone(), ty);
         let mut request = Message::new();
-        let id = getrandom::u32().map_err(|_| io::Error::other("DNS query ID unavailable"))? as u16;
-        request
-            .set_id(id)
-            .set_recursion_desired(true)
-            .add_query(q.clone());
-        let packet = request
-            .to_vec()
-            .map_err(|_| invalid("cannot encode DNS query"))?;
-        let mut response = server.exchange(dial, &packet, false).await?;
-        check_envelope(&response, id, &q)?;
-        if response.truncated() && server.kind == "udp" {
-            response = server.exchange(dial, &packet, true).await?;
-            check_envelope(&response, id, &q)?;
-        }
+        request.set_recursion_desired(true).add_query(q);
+        let response = resolver
+            .cached_query(&request, key.server, key.epoch, dial)
+            .await?;
         if response.truncated() {
             return Err(invalid("truncated DNS response"));
         }

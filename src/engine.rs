@@ -29,13 +29,37 @@ pub(crate) type Stream = Box<dyn IoStream>;
 type Pool = (hy::ClientConfig, tokio::sync::Mutex<Option<hy::Client>>);
 
 pub(crate) struct Snapshot {
+    pub refresh_tasks: TaskTracker,
+    pub refresh_stop: CancellationToken,
+    pub sets: crate::ruleset::Table,
+    owners: crate::process::Owners,
+    pub egress: crate::platform::Egress,
     pub cfg: Config,
     clients: HashMap<String, Pool>,
     pub groups: HashMap<String, crate::urltest::Group>,
     pub resolver: Option<crate::dns::Resolver>,
 }
 impl Snapshot {
-    fn new(cfg: Config) -> io::Result<Self> {
+    async fn prepare_sets(
+        self: &Arc<Self>,
+        choices: Arc<HashMap<String, String>>,
+        mode: &'static str,
+        epoch: u64,
+    ) -> io::Result<Vec<crate::ruleset::PendingSet>> {
+        let ctx = crate::resolve::Context {
+            snapshot: self.clone(),
+            choices,
+            mode,
+            epoch,
+        };
+        self.sets.prepare(&ctx).await
+    }
+
+    fn new(
+        cfg: Config,
+        egress: crate::platform::Egress,
+        refresh_tasks: TaskTracker,
+    ) -> io::Result<Self> {
         let clients = cfg
             .outbounds
             .iter()
@@ -57,21 +81,56 @@ impl Snapshot {
             })
             .collect::<io::Result<_>>()?;
         Ok(Self {
+            sets: crate::ruleset::Table::new(&cfg.route.rule_set),
+            owners: Default::default(),
+            refresh_tasks,
+            refresh_stop: CancellationToken::new(),
+            egress,
             groups,
-            resolver: cfg.dns.clone().map(crate::dns::Resolver::new).transpose()?,
+            resolver: cfg
+                .dns
+                .clone()
+                .or_else(|| egress.managed().then(crate::dns::DnsConfig::system))
+                .map(crate::dns::Resolver::new)
+                .transpose()?,
             cfg,
             clients,
         })
     }
-    pub async fn hy(&self, out: &Outbound) -> io::Result<hy::Client> {
+    pub async fn tcp(&self, peers: &[SocketAddr]) -> io::Result<TcpStream> {
+        self.egress.tcp(peers, Default::default()).await
+    }
+    pub async fn hy(
+        &self,
+        ctx: &crate::resolve::Context,
+        out: &Outbound,
+    ) -> io::Result<hy::Client> {
         let (cfg, lock) = &self.clients[&out.tag];
         let mut current = lock.lock().await;
         if let Some(client) = current.as_ref().filter(|c| !c.is_closed()) {
             return Ok(client.clone());
         }
-        let client = cfg.connect().await?;
-        *current = Some(client.clone());
-        Ok(client)
+        let peers = ctx.endpoint_ips(out).await?;
+        let mut last = invalid("no reachable QUIC endpoint");
+        for ip in peers {
+            let peer = SocketAddr::new(ip, out.server_port);
+            let socket = match self.egress.udp(peer) {
+                Ok(s) => s,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            match cfg.connect_on(peer, socket).await {
+                Ok(client) => {
+                    *current = Some(client.clone());
+                    return Ok(client);
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 }
 impl Outbound {
@@ -90,8 +149,13 @@ impl Outbound {
             browser,
         )
     }
-    pub async fn dial_vless(&self, dst: &Target, command: vless::Command) -> io::Result<Stream> {
-        let stream = TcpStream::connect((self.server.as_str(), self.server_port)).await?;
+    pub async fn dial_vless(
+        &self,
+        ctx: &crate::resolve::Context,
+        dst: &Target,
+        command: vless::Command,
+    ) -> io::Result<Stream> {
+        let stream = ctx.endpoint_tcp(self).await?;
         let user = vless::parse_uuid(&self.uuid)?;
         if self.tls.reality.is_some() {
             Ok(Box::new(
@@ -120,6 +184,7 @@ impl Outbound {
             self.password.clone(),
             ca,
         )?
+        .with_bbr_profile(&self.bbr_profile)?
         .with_down_mbps(self.down_mbps as u64)?
         .with_up_mbps(self.up_mbps as u64)
     }
@@ -148,6 +213,7 @@ impl Inbound {
             &self.tls.key.join("\n"),
             self.users.iter().map(|u| u.password.clone()).collect(),
         )?
+        .with_bbr_profile(&self.bbr_profile)?
         .with_bandwidth(
             self.up_mbps as u64,
             self.down_mbps as u64,
@@ -198,6 +264,7 @@ struct Live {
     running: bool,
     revision: u64,
     probes: CancellationToken,
+    network_changed: CancellationToken,
     choices: Arc<HashMap<String, String>>,
     epoch: u64,
     mode: Mode,
@@ -205,6 +272,11 @@ struct Live {
     connections: HashMap<u64, Active>,
 }
 impl Live {
+    fn advance_network(&mut self) {
+        self.epoch += 1;
+        std::mem::take(&mut self.network_changed).cancel();
+    }
+
     fn context(&self) -> crate::resolve::Context {
         crate::resolve::Context {
             snapshot: self.snapshot.clone(),
@@ -275,7 +347,67 @@ pub(crate) struct Shared {
     pub totals: Arc<Counters>,
 }
 impl Shared {
+    fn active(snapshot: Arc<Snapshot>, tasks: TaskTracker) -> (Arc<Self>, CancellationToken) {
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let probes = CancellationToken::new();
+        let live = Live {
+            snapshot,
+            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            running: true,
+            revision: 1,
+            probes: probes.clone(),
+            network_changed: CancellationToken::new(),
+            choices: Arc::default(),
+            epoch: 0,
+            mode: Mode::Rule,
+            next: 1,
+            connections: HashMap::new(),
+        };
+        let shared = Arc::new(Self {
+            state: watch::channel(live.status()).0,
+            live: Mutex::new(live),
+            stop: CancellationToken::new(),
+            tasks,
+            slots: Arc::new(Semaphore::new(256)),
+            totals: Arc::default(),
+        });
+        (shared, probes)
+    }
+    pub async fn cover_tcp(&self, host: &str, port: u16) -> io::Result<TcpStream> {
+        let ctx = self.live.lock().unwrap().context();
+        let ips = ctx.direct_ips(None, host).await?;
+        ctx.snapshot
+            .tcp(
+                &ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect::<Vec<_>>(),
+            )
+            .await
+    }
+
     fn start_probes(self: &Arc<Self>, snapshot: &Arc<Snapshot>, token: &CancellationToken) {
+        for spec in snapshot.sets.remote(&snapshot.cfg.route.rule_set) {
+            let (spec, snap, owner, cancel) =
+                (spec.clone(), snapshot.clone(), self.clone(), token.clone());
+            self.tasks.spawn(async move {
+                let worker = async {
+                    let mut wait = snap.sets.due(&spec);
+                    loop {
+                        tokio::time::sleep(wait).await;
+                        let (ctx,changed)={let live=owner.live.lock().unwrap();(live.context(),live.network_changed.clone())};
+                        if !Arc::ptr_eq(&ctx.snapshot,&snap) {break;}
+                        let prepared=tokio::select!{biased;_=changed.cancelled()=>{wait=Duration::ZERO;continue;},r=crate::ruleset::Table::fetch(&ctx,&spec)=>r};
+                        let live=owner.live.lock().unwrap();
+                        if !Arc::ptr_eq(&live.snapshot,&snap) || owner.stop.is_cancelled(){break;}
+                        if changed.is_cancelled(){wait=Duration::ZERO;continue;}
+                        wait=match prepared.and_then(|set|snap.sets.publish([set])) {
+                            Ok(())=>snap.sets.due(&spec),Err(_)=>{tracing::warn!("rule-set refresh failed; retaining previous data");snap.sets.retry(&spec)}
+                        };
+                    }
+                };
+                tokio::select! {_=owner.stop.cancelled()=>{},_=cancel.cancelled()=>{},_=worker=>{}}
+            });
+        }
         for tag in snapshot.groups.keys() {
             let tag = tag.clone();
             let owner = self.clone();
@@ -299,7 +431,7 @@ impl Shared {
                             if ctx.epoch == live.epoch {
                                 let (tcp, udp) = group.update(&snap, outbound, result);
                                 if tcp || udp {
-                                    live.epoch += 1;
+                                    live.advance_network();
                                     if outbound.interrupt_exist_connections {
                                         for active in live.connections.values().filter(|a| {
                                             a.selectors.contains(&tag)
@@ -326,7 +458,26 @@ impl Shared {
         network: &'static str,
         forced: Option<&str>,
     ) -> io::Result<Flow> {
-        tokio::select! {_=self.stop.cancelled()=>Err(io::Error::other("engine stopped")),r=timeout(DEADLINE,self.route_flow(inbound,dst,network,forced))=>r?}
+        self.flow_with(
+            inbound,
+            dst,
+            network,
+            forced,
+            None,
+            &mut crate::sniff::Found::default(),
+        )
+        .await
+    }
+    pub async fn flow_with(
+        self: &Arc<Self>,
+        inbound: &str,
+        dst: &Target,
+        network: &'static str,
+        forced: Option<&str>,
+        peer: Option<crate::process::Peer>,
+        source: &mut dyn crate::sniff::Source,
+    ) -> io::Result<Flow> {
+        tokio::select! {_=self.stop.cancelled()=>Err(io::Error::other("engine stopped")),r=timeout(DEADLINE,self.route_flow(inbound,dst,network,forced,peer,source))=>r?}
     }
     async fn route_flow(
         self: &Arc<Self>,
@@ -334,7 +485,10 @@ impl Shared {
         dst: &Target,
         network: &'static str,
         forced: Option<&str>,
+        peer: Option<crate::process::Peer>,
+        source: &mut dyn crate::sniff::Source,
     ) -> io::Result<Flow> {
+        let mut process = None;
         loop {
             let ctx = self.live.lock().unwrap().context();
             let mut target = dst.clone();
@@ -346,19 +500,46 @@ impl Shared {
             let cfg = &ctx.snapshot.cfg;
             let mut tag = Some(forced.unwrap_or(&cfg.route.default));
             let mut addresses = vec![];
-            if forced.is_none() {
+            let mut found = crate::sniff::Found::default();
+            let set_view = ctx.snapshot.sets.view();
+            let hijack = forced.is_none()
+                && dst.port == 53
+                && cfg.inbounds.iter().any(|e| {
+                    e.tag == inbound
+                        && e.dns_mode == "hijack"
+                        && (e.hijack_by_port
+                            || dst.host.parse().is_ok_and(|ip| e.dns_address.contains(&ip)))
+                });
+            if hijack {
+                tag = None;
+            } else if forced.is_none() {
                 for rule in &cfg.route.rules {
-                    if !rule.matches(
+                    if rule.predicate.needs_process() && process.is_none() {
+                        process = Some(match peer {
+                            Some(peer) => ctx.snapshot.owners.name(peer).await,
+                            None => None,
+                        });
+                    }
+                    let facts = crate::route::Facts {
                         inbound,
-                        &target.host,
-                        target.port,
+                        host: &target.host,
+                        port: target.port,
                         network,
-                        ctx.mode,
-                        &addresses,
-                    ) {
+                        mode: ctx.mode,
+                        resolved: &addresses,
+                        found: &found,
+                        process: process.as_ref().and_then(|v| v.as_deref()),
+                        sets: &set_view,
+                    };
+                    if !rule.predicate.matches(&facts) {
                         continue;
                     }
                     match rule.action.as_str() {
+                        "sniff" => {
+                            if found.protocol.is_empty() {
+                                found = source.sniff(&rule.sniffer, rule.wait).await?;
+                            }
+                        }
                         "hijack-dns" => {
                             tag = None;
                             break;
@@ -479,7 +660,7 @@ impl Flow {
         let dial = async {
             if out.kind == "direct" {
                 let peers = if self.addresses.is_empty() {
-                    self.context.lookup(&dst.host, None).await?
+                    self.context.direct_ips(Some(out), &dst.host).await?
                 } else {
                     self.addresses.clone()
                 };
@@ -487,22 +668,24 @@ impl Flow {
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, dst.port))
                     .collect();
-                return Ok(Box::new(TcpStream::connect(&addrs[..]).await?) as Stream);
+                return Ok(
+                    Box::new(self.snapshot.egress.tcp(&addrs, out.tcp_options).await?) as Stream,
+                );
             }
             if self.addresses.is_empty() {
-                return crate::resolve::dial_proxy(&self.snapshot, out, dst).await;
+                return crate::resolve::dial_proxy(&self.context, out, dst).await;
             }
             let mut last = invalid("no reachable destination address");
             for ip in &self.addresses {
                 let concrete = Target::new(&ip.to_string(), dst.port)?;
-                match crate::resolve::dial_proxy(&self.snapshot, out, &concrete).await {
+                match crate::resolve::dial_proxy(&self.context, out, &concrete).await {
                     Ok(stream) => return Ok(stream),
                     Err(e) => last = e,
                 }
             }
             Err(last)
         };
-        tokio::select! { _=self.cancel.cancelled()=>Err(io::Error::other("connection cancelled")), r=timeout(DEADLINE,dial)=>Ok(Box::new(Meter{stream:r??,totals:self.shared.totals.clone(),session:self.bytes.clone()}) as Stream) }
+        tokio::select! { _=self.cancel.cancelled()=>Err(io::Error::other("connection cancelled")), r=timeout(DEADLINE.max(out.tcp_options.connect),dial)=>Ok(Box::new(Meter{stream:r??,totals:self.shared.totals.clone(),session:self.bytes.clone()}) as Stream) }
     }
     pub async fn relay(&self, mut incoming: impl IoStream, mut outgoing: Stream) -> io::Result<()> {
         tokio::select! {
@@ -538,14 +721,55 @@ enum Listener {
 }
 impl Engine {
     pub async fn start(cfg: Config) -> io::Result<Self> {
-        let snapshot = Arc::new(Snapshot::new(cfg)?);
+        Self::start_inner(cfg, None).await
+    }
+
+    /// Run with interfaces already configured by the host or a privileged helper.
+    /// Each TUN tag must have exactly one handle. The provider owns OS policy and
+    /// egress exceptions; configure manual routes and disabled OS DNS in this mode.
+    pub async fn start_with_tun(
+        cfg: Config,
+        devices: HashMap<String, tun_rs::AsyncDevice>,
+    ) -> io::Result<Self> {
+        let tuns: Vec<_> = cfg.inbounds.iter().filter(|i| i.kind == "tun").collect();
+        if devices.len() != tuns.len() || tuns.iter().any(|i| !devices.contains_key(&i.tag)) {
+            return Err(invalid(
+                "provided TUN handles must match the configured inbound tags",
+            ));
+        }
+        if tuns
+            .iter()
+            .any(|i| i.auto_route || i.dns_mode != "disabled")
+        {
+            return Err(invalid(
+                "the external TUN owner manages routes and interface DNS",
+            ));
+        }
+        Self::start_inner(cfg, Some(devices)).await
+    }
+    async fn start_inner(
+        cfg: Config,
+        mut devices: Option<HashMap<String, tun_rs::AsyncDevice>>,
+    ) -> io::Result<Self> {
+        let mut egress = if cfg.route.auto_detect_interface {
+            crate::platform::Egress::detected()
+        } else {
+            crate::platform::Egress::default()
+        };
         let mut listeners = vec![];
         let mut bound = vec![];
         let mut tuns = vec![];
         let mut tun_names = vec![];
-        for entry in &snapshot.cfg.inbounds {
+        for entry in &cfg.inbounds {
             if entry.kind == "tun" {
-                let tun = crate::tun::Prepared::open(entry)?;
+                let tun = crate::tun::Prepared::open(
+                    entry,
+                    devices.as_mut().and_then(|d| d.remove(&entry.tag)),
+                )
+                .await?;
+                if entry.auto_route || entry.dns_mode != "disabled" {
+                    egress = crate::platform::Egress::tun(tun.index()?);
+                }
                 tun_names.push((entry.tag.clone(), tun.name()?));
                 tuns.push((entry.tag.clone(), tun));
                 continue;
@@ -562,28 +786,11 @@ impl Engine {
             bound.push((entry.clone(), socket));
             listeners.push((entry.tag.clone(), addr));
         }
-        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let probes = CancellationToken::new();
-        let live = Live {
-            snapshot: snapshot.clone(),
-            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            running: true,
-            revision: 1,
-            probes: probes.clone(),
-            choices: Arc::default(),
-            epoch: 0,
-            mode: Mode::Rule,
-            next: 1,
-            connections: HashMap::new(),
-        };
-        let shared = Arc::new(Shared {
-            state: watch::channel(live.status()).0,
-            live: Mutex::new(live),
-            stop: CancellationToken::new(),
-            tasks: TaskTracker::new(),
-            slots: Arc::new(Semaphore::new(256)),
-            totals: Arc::default(),
-        });
+        let tasks = TaskTracker::new();
+        let snapshot = Arc::new(Snapshot::new(cfg, egress, tasks.clone())?);
+        let initial_sets = snapshot.prepare_sets(Arc::default(), "Rule", 0).await?;
+        snapshot.sets.publish(initial_sets)?;
+        let (shared, probes) = Shared::active(snapshot.clone(), tasks);
         for (inbound, socket) in bound {
             let owner = shared.clone();
             shared.tasks.spawn(async move {
@@ -694,7 +901,7 @@ impl Engine {
     pub fn set_mode(&self, mode: Mode) {
         let mut l = self.shared.live.lock().unwrap();
         if l.mode != mode {
-            l.epoch += 1;
+            l.advance_network();
         }
         l.mode = mode;
         self.shared.state.send_replace(l.status());
@@ -718,7 +925,7 @@ impl Engine {
         let interrupt =
             out.interrupt_exist_connections && l.choices.get(tag).unwrap_or(default) != member;
         if l.choices.get(tag).is_none_or(|s| s != member) {
-            l.epoch += 1;
+            l.advance_network();
         }
         Arc::make_mut(&mut l.choices).insert(tag.into(), member.into());
         if interrupt {
@@ -737,7 +944,7 @@ impl Engine {
         self.apply_revision(cfg, None).await
     }
     pub async fn apply_revision(&self, cfg: Config, expected: Option<u64>) -> io::Result<Apply> {
-        {
+        let (base, changed) = {
             let live = self.shared.live.lock().unwrap();
             let old = &live.snapshot.cfg;
             if self.shared.stop.is_cancelled() {
@@ -749,13 +956,29 @@ impl Engine {
             if cfg.dns.as_ref().and_then(|d| d.fake_identity())
                 != old.dns.as_ref().and_then(|d| d.fake_identity())
                 || cfg.inbounds != old.inbounds
+                || cfg.route.auto_detect_interface != old.route.auto_detect_interface
+                || cfg.log.timestamp != old.log.timestamp
                 || cfg.log.level != old.log.level
                 || cfg.log.disabled != old.log.disabled
             {
                 return Ok(Apply::RestartRequired);
             }
-        }
-        let next = Arc::new(Snapshot::new(cfg)?);
+            (live.context(), live.network_changed.clone())
+        };
+        let next = Arc::new(Snapshot::new(
+            cfg,
+            base.snapshot.egress,
+            self.shared.tasks.clone(),
+        )?);
+        let staged_dns = next.refresh_stop.clone().drop_guard();
+        next.sets.inherit(&base.snapshot, &next.cfg.route.rule_set);
+        let stale =
+            || io::Error::other("stale revision or network context during rule-set preparation");
+        let pending = if next.sets.missing(&next.cfg.route.rule_set) {
+            tokio::select! {biased;_=self.shared.stop.cancelled()=>return Err(io::Error::other("engine stopped")),_=changed.cancelled()=>return Err(stale()),r=next.prepare_sets(base.choices,base.mode,base.epoch)=>r?}
+        } else {
+            Vec::new()
+        };
         let mut l = self.shared.live.lock().unwrap();
         if self.shared.stop.is_cancelled() {
             return Err(io::Error::other("engine stopped"));
@@ -766,11 +989,19 @@ impl Engine {
         if next.cfg.dns.as_ref().and_then(|d| d.fake_identity())
             != l.snapshot.cfg.dns.as_ref().and_then(|d| d.fake_identity())
             || next.cfg.inbounds != l.snapshot.cfg.inbounds
+            || next.cfg.route.auto_detect_interface != l.snapshot.cfg.route.auto_detect_interface
+            || next.cfg.log.timestamp != l.snapshot.cfg.log.timestamp
             || next.cfg.log.level != l.snapshot.cfg.log.level
             || next.cfg.log.disabled != l.snapshot.cfg.log.disabled
         {
             return Ok(Apply::RestartRequired);
         }
+        if !pending.is_empty() && changed.is_cancelled() {
+            return Err(stale());
+        }
+        // Serialize the last validity check, cache publication and revision swap
+        // with selector/mode changes. Failed or cancelled downloads own no live files.
+        next.sets.publish(pending)?;
         let changed: Vec<_> = next
             .cfg
             .outbounds
@@ -818,6 +1049,9 @@ impl Engine {
         l.probes.cancel();
         l.probes = CancellationToken::new();
         let probes = l.probes.clone();
+        l.snapshot.refresh_stop.cancel();
+        l.advance_network();
+        staged_dns.disarm();
         l.snapshot = next.clone();
         l.revision += 1;
         let revision = l.revision;
@@ -852,6 +1086,7 @@ impl Engine {
         self.shared.stop.cancel();
         {
             let mut live = self.shared.live.lock().unwrap();
+            live.snapshot.refresh_stop.cancel();
             live.running = false;
             self.shared.state.send_replace(live.status());
         }
@@ -867,7 +1102,11 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.shared.stop.cancel();
         let mut l = self.shared.live.lock().unwrap();
+        l.snapshot.refresh_stop.cancel();
         l.running = false;
         self.shared.state.send_replace(l.status());
     }
 }
+
+#[cfg(test)]
+mod profile_tests;

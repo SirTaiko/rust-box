@@ -20,6 +20,7 @@ pub struct ClientConfig {
     password: http::HeaderValue,
     receive_bytes_per_second: u64,
     transmit_bytes_per_second: u64,
+    bbr_profile: crate::BbrProfile,
     config: quinn::ClientConfig,
 }
 
@@ -76,8 +77,15 @@ impl ClientConfig {
             password,
             receive_bytes_per_second: 0,
             transmit_bytes_per_second: 0,
+            bbr_profile: Default::default(),
             config,
         })
+    }
+
+    /// Select the adaptive sender used when the Hysteria bandwidth negotiation chooses BBR.
+    pub fn with_bbr_profile(mut self, name: &str) -> io::Result<Self> {
+        self.bbr_profile = crate::BbrProfile::parse(name)?;
+        Ok(self)
     }
 
     /// Announce the requested download rate to the server. Zero requests adaptive congestion control.
@@ -114,7 +122,26 @@ impl ClientConfig {
             SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         };
         let endpoint = Endpoint::client((local, 0).into())?;
-        let rate_switch = Arc::new(crate::congestion::Rate::default());
+        self.connect_endpoint(peer, endpoint).await
+    }
+
+    /// Use a socket already bound by an embedding application's network policy.
+    pub async fn connect_on(
+        &self,
+        peer: SocketAddr,
+        socket: std::net::UdpSocket,
+    ) -> io::Result<Client> {
+        let endpoint = Endpoint::new(
+            Default::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        deadline(self.connect_endpoint(peer, endpoint)).await
+    }
+
+    async fn connect_endpoint(&self, peer: SocketAddr, endpoint: Endpoint) -> io::Result<Client> {
+        let rate_switch = Arc::new(crate::congestion::Rate::new(self.bbr_profile));
         let mut quic_config = self.config.clone();
         quic_config.transport_config(transport(rate_switch.clone()));
         let conn = endpoint
@@ -178,6 +205,7 @@ impl ClientConfig {
                 datagrams,
             }),
             router,
+            congestion: rate_switch.control(),
             udp,
         })
     }
@@ -205,9 +233,15 @@ pub struct Client {
     lifetime: Arc<Lifetime>,
     router: Arc<Router>,
     udp: bool,
+    congestion: crate::CongestionControl,
 }
 
 impl Client {
+    /// Authenticated connection's negotiated upload controller.
+    pub fn congestion_control(&self) -> crate::CongestionControl {
+        self.congestion
+    }
+
     pub fn is_closed(&self) -> bool {
         self.lifetime.conn.close_reason().is_some()
     }

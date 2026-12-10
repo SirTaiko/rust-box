@@ -61,9 +61,54 @@ impl Server {
         tcp_fallback: bool,
     ) -> io::Result<Message> {
         if self.kind == "local" {
-            return local_addresses(packet).await;
+            let request =
+                Message::from_vec(packet).map_err(|_| invalid("invalid local DNS question"))?;
+            let q = request
+                .query()
+                .ok_or_else(|| invalid("missing local DNS question"))?;
+            let raw = !matches!(
+                q.query_type(),
+                hickory_proto::rr::RecordType::A | hickory_proto::rr::RecordType::AAAA
+            );
+            return match dial.physical_servers(&q.name().to_ascii(), raw).await? {
+                Some(servers) => physical_query(packet, &servers, tcp_fallback).await,
+                None => local_addresses(packet).await,
+            };
         }
-        let dest = SocketAddr::new(self.server, self.server_port);
+        let addresses = match self.server.parse::<std::net::IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => {
+                let reference = self
+                    .domain_resolver
+                    .as_ref()
+                    .ok_or_else(|| invalid("no DNS bootstrap resolver"))?;
+                dial.bootstrap(&self.server, reference).await?
+            }
+        };
+        let mut last = invalid("no reachable DNS endpoint");
+        for ip in addresses {
+            match self
+                .exchange_at(
+                    dial,
+                    packet,
+                    tcp_fallback,
+                    SocketAddr::new(ip, self.server_port),
+                )
+                .await
+            {
+                Ok(msg) => return Ok(msg),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+    async fn exchange_at(
+        &self,
+        dial: &impl DnsDial,
+        packet: &[u8],
+        tcp_fallback: bool,
+        dest: SocketAddr,
+    ) -> io::Result<Message> {
         let detour = (!self.detour.is_empty()).then_some(self.detour.as_str());
         let bytes = if self.kind == "udp" && !tcp_fallback {
             dial.udp(dest, detour, packet).await?
@@ -161,15 +206,82 @@ async fn framed(mut stream: Stream, packet: &[u8]) -> io::Result<Vec<u8>> {
     Ok(reply)
 }
 
-async fn local_addresses(packet: &[u8]) -> io::Result<Message> {
-    use hickory_proto::{
-        op::MessageType,
-        rr::{
-            RData, Record, RecordType,
-            rdata::{A, AAAA},
-        },
+async fn physical_query(
+    packet: &[u8],
+    servers: &[crate::platform::NameServer],
+    tcp: bool,
+) -> io::Result<Message> {
+    let request = Message::from_vec(packet).map_err(|_| invalid("invalid DNS question"))?;
+    let question = request
+        .query()
+        .ok_or_else(|| invalid("missing DNS question"))?;
+    let hosts = if cfg!(windows) {
+        std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "C:\\Windows".into())
+            .join("System32/drivers/etc/hosts")
+    } else {
+        "/etc/hosts".into()
     };
-    use std::net::IpAddr;
+    let name = question.name().to_ascii();
+    if matches!(
+        question.query_type(),
+        hickory_proto::rr::RecordType::A | hickory_proto::rr::RecordType::AAAA
+    ) && let Ok(text) = std::fs::read_to_string(hosts)
+    {
+        let mut addresses = vec![];
+        for line in text.lines() {
+            let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+            let ip = words
+                .next()
+                .and_then(|v| v.parse::<std::net::IpAddr>().ok());
+            if let Some(ip) = ip
+                && words.any(|w| w.eq_ignore_ascii_case(name.trim_end_matches('.')))
+            {
+                addresses.push(ip);
+            }
+        }
+        if !addresses.is_empty() {
+            return local_response(&request, addresses);
+        }
+    }
+    let mut last = invalid("no physical DNS server");
+    for server in servers {
+        let peer = server.address;
+        let tcp_stream = || async {
+            Ok::<Stream, io::Error>(Box::new(
+                server.egress.tcp(&[peer], Default::default()).await?,
+            ))
+        };
+        let attempt = async {
+            let data = if tcp {
+                framed(tcp_stream().await?, packet).await?
+            } else {
+                server.egress.dns_datagram(peer, packet).await?
+            };
+            let mut response =
+                Message::from_vec(&data).map_err(|_| invalid("invalid physical DNS response"))?;
+            super::check_envelope(&response, request.id(), question)?;
+            if response.truncated() && !tcp {
+                let data = framed(tcp_stream().await?, packet).await?;
+                response =
+                    Message::from_vec(&data).map_err(|_| invalid("invalid DNS TCP fallback"))?;
+                super::check_envelope(&response, request.id(), question)?;
+            }
+            // Local system answers follow network changes and never seed another link's cache.
+            super::cache::retime(&mut response, 0);
+            Ok(response)
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(2), attempt).await {
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(err)) => last = err,
+            Err(_) => last = io::ErrorKind::TimedOut.into(),
+        }
+    }
+    Err(last)
+}
+async fn local_addresses(packet: &[u8]) -> io::Result<Message> {
+    use hickory_proto::rr::RecordType;
     let reply = Message::from_vec(packet).map_err(|_| invalid("invalid local DNS request"))?;
     let q = reply
         .query()
@@ -195,6 +307,20 @@ async fn local_addresses(packet: &[u8]) -> io::Result<Message> {
             break;
         }
     }
+    local_response(&reply, addresses)
+}
+fn local_response(reply: &Message, addresses: Vec<std::net::IpAddr>) -> io::Result<Message> {
+    use hickory_proto::{
+        op::MessageType,
+        rr::{
+            RData, Record, RecordType,
+            rdata::{A, AAAA},
+        },
+    };
+    use std::net::IpAddr;
+    let q = reply
+        .query()
+        .ok_or_else(|| invalid("missing DNS question"))?;
     let mut response = Message::new();
     response
         .set_id(reply.id())

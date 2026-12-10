@@ -2,11 +2,12 @@
 name = "mvpn-hysteria2"
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "(MIT OR Apache-2.0) AND MIT AND BSD-3-Clause"
 publish = false
 
 [dependencies]
 bytes = "1"
+fastrand = "2"
 h3 = { package = "htrio-h3", version = "=0.0.11" }
 h3-quinn = { package = "htrio-h3-quinn", version = "=0.0.13" }
 http = "1"

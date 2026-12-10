@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, sync::Notify, time::timeout};
+use tokio::{sync::Notify, time::timeout};
 use tokio_rustls::{
     TlsConnector,
     rustls::{self, RootCertStore, pki_types::ServerName},
@@ -41,7 +41,7 @@ pub(crate) struct Group {
     state: Mutex<Results>,
     wake: Notify,
 }
-fn duration(text: &str, default: Duration) -> Option<Duration> {
+pub(crate) fn duration(text: &str, default: Duration) -> Option<Duration> {
     if text.is_empty() || text == "0s" {
         return Some(default);
     }
@@ -52,6 +52,7 @@ fn duration(text: &str, default: Duration) -> Option<Duration> {
         "s" => 1000,
         "m" => 60_000,
         "h" => 3_600_000,
+        "d" => 86_400_000,
         _ => return None,
     })?;
     if ms == 0 {
@@ -231,14 +232,14 @@ impl Group {
                 .to_string();
         }
         let mut carrier: Stream = if out.kind == "direct" {
-            let ips = ctx.lookup(&dst.host, None).await?;
+            let ips = ctx.direct_ips(Some(out), &dst.host).await?;
             let targets: Vec<_> = ips
                 .into_iter()
                 .map(|ip| std::net::SocketAddr::new(ip, dst.port))
                 .collect();
-            Box::new(TcpStream::connect(&targets[..]).await?)
+            Box::new(ctx.snapshot.egress.tcp(&targets, out.tcp_options).await?)
         } else {
-            dial_proxy(&ctx.snapshot, out, &dst).await?
+            dial_proxy(ctx, out, &dst).await?
         };
         if https {
             let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

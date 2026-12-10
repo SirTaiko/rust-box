@@ -55,6 +55,28 @@ def hello_shape(record):
                 groups.append((grease(group), size))
                 j += 4 + size
             fields[kind] = groups
+        elif kind == 41:
+            # Ticket identities, ages and binders are opaque and session-specific.
+            # Only record counts and lengths; keep their contents out of diagnostics.
+            identities_end = 2 + int.from_bytes(value[:2], "big")
+            off = 2
+            sizes = []
+            while off < identities_end:
+                size = int.from_bytes(value[off:off+2], "big")
+                sizes.append(size)
+                off += 2 + size + 4
+            assert off == identities_end and off + 2 <= len(value)
+            binders_end = off + 2 + int.from_bytes(value[off:off+2], "big")
+            off += 2
+            binders = []
+            while off < binders_end:
+                size = value[off]
+                binders.append(size)
+                off += 1 + size
+            assert off == binders_end == len(value) and len(binders) == len(sizes)
+            fields[kind] = (sizes, binders)
+        elif kind == 35:
+            fields[kind] = len(value) # legacy session_ticket; preserve privacy of identity
         elif kind == 65037:
             # ECH GREASE advertises an outer hello with changing nonces, config ID
             # and ciphertext. Validate framing without equating individual draws.
@@ -72,6 +94,108 @@ def hello_shape(record):
             fields[kind] = value
     assert pos == end == len(record)
     return (sid_len, ciphers, exts, fields)
+
+
+HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+
+
+def server_hello(record):
+    pos = 39 + record[38] + 3  # legacy_session_id, cipher suite, compression
+    end = pos + 2 + int.from_bytes(record[pos:pos+2], "big")
+    pos += 2
+    group = None
+    psk = False
+    while pos < end:
+        kind, size = struct.unpack_from("!HH", record, pos)
+        pos += 4
+        value = record[pos:pos+size]
+        assert len(value) == size
+        if kind == 51:
+            group = int.from_bytes(value[:2], "big")
+        if kind == 41:
+            assert size == 2
+            psk = True
+        pos += size
+    assert pos == end == len(record)
+    return (record[6:38] == HRR_RANDOM, group, psk)
+
+
+class HelloTrace:
+    def __init__(self):
+        self.clients = []
+        self.servers = []
+        self.parse_error = None
+
+    def records(self, client):
+        # Observation is passive. Never wait for TLS framing to forward data.
+        # Support TCP segmentation, handshake fragmentation, and compatibility CCS.
+        buffered = bytearray()
+        handshake = bytearray()
+        def feed(chunk):
+            if self.servers and not self.servers[-1][0]:
+                return # the rest of the handshake is encrypted
+            buffered.extend(chunk)
+            while len(buffered) >= 5:
+                kind, version, size = struct.unpack_from("!BHH", buffered)
+                assert kind in (20, 21, 22, 23) and version in (0x0301, 0x0302, 0x0303)
+                assert size <= 18432
+                if len(buffered) < 5 + size:
+                    return
+                if kind == 22:
+                    handshake.extend(buffered[5:5+size])
+                    while len(handshake) >= 4:
+                        length = 4 + int.from_bytes(handshake[1:4], "big")
+                        assert length <= 131072
+                        if len(handshake) < length:
+                            break
+                        message = bytes(handshake[:length])
+                        del handshake[:length]
+                        if client and message[0] == 1:
+                            self.clients.append(hello_shape(message))
+                        if not client and message[0] == 2:
+                            reply = server_hello(message)
+                            self.servers.append(reply)
+                            if not reply[0]:
+                                return
+                del buffered[:5+size]
+        return feed
+
+
+async def capture_tls(reader, writer, port, captures):
+    trace = HelloTrace()
+    captures.append(trace)
+    remote = None
+    try:
+        upstream, remote = await asyncio.open_connection("127.0.0.1", port)
+        async def forward(source, destination, feed):
+            while chunk := await source.read(65536):
+                if trace.parse_error is None:
+                    try:
+                        feed(chunk)
+                    except (AssertionError, IndexError, struct.error) as error:
+                        trace.parse_error = type(error).__name__
+                destination.write(chunk)
+                await destination.drain()
+            with contextlib.suppress(OSError):
+                destination.write_eof()
+        async with asyncio.TaskGroup() as group:
+            group.create_task(forward(reader, remote, trace.records(True)))
+            group.create_task(forward(upstream, writer, trace.records(False)))
+    except* (EOFError, ConnectionError):
+        pass
+    finally:
+        writer.close()
+        if remote:
+            remote.close()
+
+
+def ordinary_tls(context, port, session=None):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        with context.wrap_socket(raw, server_hostname="localhost", session=session) as s:
+            s.sendall(b"ticket-control")
+            with s.makefile("rb") as f:
+                assert f.read(14) == b"ticket-control" and s.version() == "TLSv1.3"
+            return s.session_reused, s.session
 
 
 def free_port():
@@ -240,30 +364,16 @@ async def run(native, reference):
                     writer.close()
                 half = await listener(after_eof)
                 captures = []
-                async def capture(r, w):
-                    remote = None
-                    try:
-                        upstream, remote = await asyncio.open_connection("127.0.0.1", port)
-                        header = await r.readexactly(5)
-                        record = await r.readexactly(int.from_bytes(header[3:], "big"))
-                        captures.append(hello_shape(record))
-                        remote.write(header + record)
-                        async def forward(source, destination):
-                            await relay(source, destination)
-                            with contextlib.suppress(OSError):
-                                destination.write_eof()
+                tap = await listener(lambda r, w:  capture_tls(r, w, port, captures))
 
-                        async with asyncio.TaskGroup() as group:
-                            group.create_task(forward(r, remote))
-                            group.create_task(forward(upstream, w))
-                    except* (EOFError, ConnectionError):
-                        pass
-                    finally:
-                        w.close()
-                        if remote:
-                            remote.close()
-
-                tap = await listener(capture)
+                retry_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                retry_tls.load_cert_chain(work / "cert", work / "key")
+                retry_tls.minimum_version = retry_tls.maximum_version = ssl.TLSVersion.TLSv1_3
+                retry_tls.set_ecdh_curve("secp384r1")
+                retry_tls.set_alpn_protocols(["h2", "http/1.1"])
+                retry_origin = await listener(echo, retry_tls)
+                cover_captures = []
+                retry_cover = await listener(lambda r, w:  capture_tls(r, w, retry_origin, cover_captures))
                 keys = subprocess.check_output([reference, "generate", "reality-keypair"], text=True).splitlines()
                 private, public = [line.split()[-1] for line in keys]
                 user = "11111111-1111-1111-1111-111111111111"
@@ -275,11 +385,15 @@ async def run(native, reference):
                 server_cfg = cfg
                 for server in (reference, native):
                     async with run_core(server, server_cfg, work, port):
-                        # Unauthenticated ordinary TLS reaches the configured cover.
-                        r, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port, ssl=client_tls, server_hostname="localhost"), 5)
-                        w.write(b"cover echo")
-                        assert await asyncio.wait_for(r.readexactly(10), 3) == b"cover echo"
-                        w.close()
+                        # Positive TLS 1.3 resumption control on the same fallback and capture path.
+                        first = len(captures)
+                        reused, ticket = await asyncio.to_thread(ordinary_tls, client_tls, tap)
+                        assert not reused and ticket.has_ticket
+                        reused, _ = await asyncio.to_thread(ordinary_tls, client_tls, tap, ticket)
+                        assert reused
+                        fresh, resumed = captures[first:]
+                        assert 41 not in fresh.clients[0][2] and not fresh.servers[-1][2]
+                        assert 41 in resumed.clients[0][2] and resumed.servers[-1][2]
                         for browser in ["chrome", "firefox"]:
                             runs = []
                             for exe in (reference, native):
@@ -293,6 +407,14 @@ async def run(native, reference):
                                 idx = len(captures)
                                 async with run_core(exe, cfg, work, local_port), asyncio.timeout(20):
                                     await traffic(local_port, clear, cover, udp.get_extra_info("sockname")[1], client_tls)
+                                    # Open the same destination twice more via the same running client.
+                                    for _ in range(2):
+                                        r, w, _ = await socks(local_port, 1, clear)
+                                        w.write(b"same peer")
+                                        await w.drain()
+                                        assert await r.readexactly(9) == b"same peer"
+                                        w.close()
+                                        await w.wait_closed()
                                     if exe == native:
                                         r, w, _ = await socks(local_port, 1, half)
                                         w.write(b"half-close")
@@ -302,8 +424,11 @@ async def run(native, reference):
                                         w.close()
 
                                 run_captures = captures[idx:]
-                                assert len(run_captures) >= 3
-                                runs.append(run_captures)
+                                assert len(run_captures) >= 5
+                                assert all(t.parse_error is None for t in run_captures)
+                                assert all(len(t.clients) == 1 and 41 not in t.clients[0][2] for t in run_captures)
+                                assert all(len(t.servers) == 1 and not t.servers[0][0] and not t.servers[0][2] for t in run_captures)
+                                runs.append([t.clients[0] for t in run_captures])
                             ref = runs[0][0]
                             for sid, ciphers, exts, fields in runs[1]:
                                 assert (sid, ciphers) == ref[:2], (browser, "cipher suites or session ID length")
@@ -314,7 +439,7 @@ async def run(native, reference):
                                     assert sorted(map(str, exts)) == sorted(map(str, ref[2])), (browser, "extensions", exts, ref[2])
                             if browser == "chrome":
                                 assert len({tuple(c[2]) for c in runs[1]}) > 1, "Chrome extension order is fixed"
-                            print(f"{server.name} server, {browser}: ClientHello, TCP echo, TLS 1.3 echo, XUDP echo passed")
+                            print(f"{server.name} server, {browser}: fresh ClientHello on repeated connections, TCP/TLS 1.3/XUDP echo passed")
                         # Bad authentication must never cause a connection to the nominated destination.
                         client = reference if server == native else native
                         for kind in ("short_id", "uuid"):
@@ -329,7 +454,41 @@ async def run(native, reference):
                             async with run_core(client, bad, work, lp), asyncio.timeout(10):
                                 await denied(lp, sink)
                             assert not denied_calls
-                        print(f"{server.name} server: rejected bad short ID and UUID")
+                        print(f"{server.name} server: rejected bad short ID and UUID; fallback resumed with PSK")
+
+                    retry_config = copy.deepcopy(server_cfg)
+                    retry_config["inbounds"][0]["tls"]["reality"]["handshake"]["server_port"] = retry_cover
+                    async with run_core(server, retry_config, work, port):
+                        pos = len(captures)
+                        await asyncio.to_thread(ordinary_tls, client_tls, tap)
+                        ordinary = captures[pos]
+                        assert ordinary.parse_error is None
+                        assert ordinary.servers == [(True, 24, False), (False, 24, False)]
+                        assert len(ordinary.clients) == 2 and ordinary.clients[1][3][51] == [(24, 97)]
+                        for browser in ["chrome", "firefox"]:
+                            for client in (reference, native):
+                                trial = copy.deepcopy(cfg)
+                                trial["outbounds"][0]["tls"]["utls"]["fingerprint"] = browser
+                                lp = free_port()
+                                trial["inbounds"][0]["listen_port"] = lp
+                                external, internal = len(captures), len(cover_captures)
+                                async with run_core(client, trial, work, lp), asyncio.timeout(12):
+                                    await denied(lp, sink)
+                                outside = captures[external:]
+                                inside = cover_captures[internal:]
+                                assert all(t.parse_error is None for t in outside + inside)
+                                assert outside and any(reply[:2] == (True, 24) for t in inside for reply in t.servers)
+                                for t in outside:
+                                    fields = t.clients[0][3]
+                                    assert 24 in fields[10] and 24 not in [g for g, _ in fields[51]]
+                                    if client == reference:
+                                        assert t.servers == [(True, 24, False), (False, 24, False)]
+                                        assert len(t.clients) == 2 and t.clients[1][3][51] == [(24, 97)]
+                                    else:
+                                        assert t.servers == [(True, 24, False)] and len(t.clients) == 1
+                                assert not denied_calls, "unsupported cover opened a VLESS destination"
+                                print(f"{server.name} server/{client.name}/{browser}: "
+                                      f"P-384 HRR, {len(outside[0].clients)} ClientHello, no VLESS payload")
         finally:
             udp.close()
 

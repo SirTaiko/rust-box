@@ -24,6 +24,7 @@ aws-lc-sys	0.47.0	ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-C
 base64	0.22.1	MIT OR Apache-2.0	https://github.com/marshallpierce/rust-base64	https://crates.io/crates/base64/0.22.1
 base64	0.23.1	MIT OR Apache-2.0	https://github.com/marshallpierce/rust-base64	https://crates.io/crates/base64/0.23.1
 base64ct	1.8.3	Apache-2.0 OR MIT	https://github.com/RustCrypto/formats	https://crates.io/crates/base64ct/1.8.3
+bindgen	0.72.1	BSD-3-Clause	https://github.com/rust-lang/rust-bindgen	https://crates.io/crates/bindgen/0.72.1
 bit-set	0.8.0	Apache-2.0 OR MIT	https://github.com/contain-rs/bit-set	https://crates.io/crates/bit-set/0.8.0
 bit-vec	0.8.0	Apache-2.0 OR MIT	https://github.com/contain-rs/bit-vec	https://crates.io/crates/bit-vec/0.8.0
 bit-vec	0.9.1	Apache-2.0 OR MIT	https://github.com/contain-rs/bit-vec	https://crates.io/crates/bit-vec/0.9.1
@@ -41,11 +42,13 @@ bytecount	0.6.9	Apache-2.0/MIT	https://github.com/llogiq/bytecount	https://crate
 byteorder	1.5.1	Unlicense OR MIT	https://github.com/BurntSushi/byteorder	https://crates.io/crates/byteorder/1.5.1
 bytes	1.12.2	MIT	https://github.com/tokio-rs/bytes	https://crates.io/crates/bytes/1.12.2
 cc	1.13.0	MIT OR Apache-2.0	https://github.com/rust-lang/cc-rs	https://crates.io/crates/cc/1.13.0
+cexpr	0.6.0	Apache-2.0/MIT	https://github.com/jethrogb/rust-cexpr	https://crates.io/crates/cexpr/0.6.0
 cfg-if	1.0.5	MIT OR Apache-2.0	https://github.com/rust-lang/cfg-if	https://crates.io/crates/cfg-if/1.0.5
 cfg_aliases	0.2.2	MIT	https://github.com/katharostech/cfg_aliases	https://crates.io/crates/cfg_aliases/0.2.2
 chacha20	0.10.2	MIT OR Apache-2.0	https://github.com/RustCrypto/stream-ciphers	https://crates.io/crates/chacha20/0.10.2
 chacha20poly1305	0.11.0	Apache-2.0 OR MIT	https://github.com/RustCrypto/AEADs	https://crates.io/crates/chacha20poly1305/0.11.0
 cipher	0.5.2	MIT OR Apache-2.0	https://github.com/RustCrypto/traits	https://crates.io/crates/cipher/0.5.2
+clang-sys	1.9.1	Apache-2.0	https://github.com/KyleMayes/clang-sys	https://crates.io/crates/clang-sys/1.9.1
 cmake	0.1.58	MIT OR Apache-2.0	https://github.com/rust-lang/cmake-rs	https://crates.io/crates/cmake/0.1.58
 cmov	0.5.4	Apache-2.0 OR MIT	https://github.com/RustCrypto/utils	https://crates.io/crates/cmov/0.5.4
 compression-codecs	0.4.49	MIT OR Apache-2.0	https://github.com/Nullus157/async-compression	https://crates.io/crates/compression-codecs/0.4.49
@@ -115,6 +118,7 @@ getrandom	0.2.17	MIT OR Apache-2.0	https://github.com/rust-random/getrandom	http
 getrandom	0.3.4	MIT OR Apache-2.0	https://github.com/rust-random/getrandom	https://crates.io/crates/getrandom/0.3.4
 getrandom	0.4.4	MIT OR Apache-2.0	https://github.com/rust-random/getrandom	https://crates.io/crates/getrandom/0.4.4
 ghash	0.6.0	Apache-2.0 OR MIT	https://github.com/RustCrypto/universal-hashes	https://crates.io/crates/ghash/0.6.0
+glob	0.3.4	MIT OR Apache-2.0	https://github.com/rust-lang/glob	https://crates.io/crates/glob/0.3.4
 h2	0.4.21	MIT	https://github.com/hyperium/h2	https://crates.io/crates/h2/0.4.21
 hash32	0.3.1	MIT OR Apache-2.0	https://github.com/japaric/hash32	https://crates.io/crates/hash32/0.3.1
 hashbrown	0.16.1	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown	https://crates.io/crates/hashbrown/0.16.1
@@ -150,6 +154,7 @@ idna_adapter	1.2.2	Apache-2.0 OR MIT	https://github.com/hsivonen/idna_adapter	ht
 indexmap	2.14.2	Apache-2.0 OR MIT	https://github.com/indexmap-rs/indexmap	https://crates.io/crates/indexmap/2.14.2
 inout	0.2.6	MIT OR Apache-2.0	https://github.com/RustCrypto/utils	https://crates.io/crates/inout/0.2.6
 ipnet	2.12.3	MIT OR Apache-2.0	https://github.com/krisprice/ipnet	https://crates.io/crates/ipnet/2.12.3
+itertools	0.13.0	MIT OR Apache-2.0	https://github.com/rust-itertools/itertools	https://crates.io/crates/itertools/0.13.0
 itertools	0.15.0	MIT OR Apache-2.0	https://github.com/rust-itertools/itertools	https://crates.io/crates/itertools/0.15.0
 itoa	1.0.19	MIT OR Apache-2.0	https://github.com/dtolnay/itoa	https://crates.io/crates/itoa/1.0.19
 jobserver	0.1.35	MIT OR Apache-2.0	https://github.com/rust-lang/jobserver-rs	https://crates.io/crates/jobserver/0.1.35
@@ -159,6 +164,7 @@ jsonschema-regex	0.46.10	MIT	https://github.com/Stranger6667/jsonschema	https://
 keccak	0.2.2	Apache-2.0 OR MIT	https://github.com/RustCrypto/sponges	https://crates.io/crates/keccak/0.2.2
 lazy_static	1.5.1	MIT OR Apache-2.0	https://github.com/rust-lang-nursery/lazy-static.rs	https://crates.io/crates/lazy_static/1.5.1
 libc	0.2.191	MIT OR Apache-2.0	https://github.com/rust-lang/libc	https://crates.io/crates/libc/0.2.191
+libloading	0.8.9	ISC	https://github.com/nagisa/rust_libloading/	https://crates.io/crates/libloading/0.8.9
 libloading	0.9.1	ISC	https://github.com/nagisa/rust_libloading/	https://crates.io/crates/libloading/0.9.1
 libsqlite3-sys	0.37.0	MIT	https://github.com/rusqlite/rusqlite	https://crates.io/crates/libsqlite3-sys/0.37.0
 linux-raw-sys	0.12.1	Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT	https://github.com/sunfishcode/linux-raw-sys	https://crates.io/crates/linux-raw-sys/0.12.1
@@ -178,11 +184,16 @@ ml-dsa	0.1.2	Apache-2.0 OR MIT	https://github.com/RustCrypto/signatures	https://
 module-lattice	0.2.6	Apache-2.0 OR MIT	https://github.com/RustCrypto/KEMs	https://crates.io/crates/module-lattice/0.2.6
 multiversion_no_op	1.0.0	Apache-2.0 OR MIT	https://github.com/hsivonen/multiversion_no_op	https://crates.io/crates/multiversion_no_op/1.0.0
 netconfig-rs	0.1.7	MIT	https://github.com/tun-rs/netconfig-rs	https://crates.io/crates/netconfig-rs/0.1.7
+netlink-packet-core	0.7.0	MIT	https://github.com/rust-netlink/netlink-packet-core	https://crates.io/crates/netlink-packet-core/0.7.0
 netlink-packet-core	0.9.0	MIT	https://github.com/rust-netlink/netlink-packet-core	https://crates.io/crates/netlink-packet-core/0.9.0
 netlink-packet-route	0.33.0	MIT	https://github.com/rust-netlink/netlink-packet-route	https://crates.io/crates/netlink-packet-route/0.33.0
 netlink-packet-route	0.34.0	MIT	https://github.com/rust-netlink/netlink-packet-route	https://crates.io/crates/netlink-packet-route/0.34.0
+netlink-packet-sock-diag	0.4.2	MIT	https://github.com/rust-netlink/netlink-packet-sock-diag	https://crates.io/crates/netlink-packet-sock-diag/0.4.2
+netlink-packet-utils	0.5.2	MIT	https://github.com/rust-netlink/netlink-packet-utils	https://crates.io/crates/netlink-packet-utils/0.5.2
+netlink-sys	0.8.8	MIT	https://github.com/rust-netlink/netlink-sys	https://crates.io/crates/netlink-sys/0.8.8
 netlink-sys	0.9.0	MIT	https://github.com/rust-netlink/netlink-sys	https://crates.io/crates/netlink-sys/0.9.0
 netstack-smoltcp	0.2.5	MIT OR Apache-2.0	https://github.com/cavivie/netstack-smoltcp	https://crates.io/crates/netstack-smoltcp/0.2.5
+netstat2	0.11.2	MIT OR Apache-2.0	https://github.com/ohadravid/netstat2-rs	https://crates.io/crates/netstat2/0.11.2
 nix	0.30.1	MIT	https://github.com/nix-rust/nix	https://crates.io/crates/nix/0.30.1
 nix	0.32.0	MIT	https://github.com/nix-rust/nix	https://crates.io/crates/nix/0.32.0
 nom	7.1.3	MIT	https://github.com/Geal/nom	https://crates.io/crates/nom/7.1.3
@@ -191,6 +202,7 @@ num-bigint	0.4.8	MIT OR Apache-2.0	https://github.com/rust-num/num-bigint	https:
 num-cmp	0.1.0	MIT/Apache-2.0	https://github.com/lifthrasiir/num-cmp	https://crates.io/crates/num-cmp/0.1.0
 num-complex	0.4.6	MIT OR Apache-2.0	https://github.com/rust-num/num-complex	https://crates.io/crates/num-complex/0.4.6
 num-conv	0.2.2	MIT OR Apache-2.0	https://github.com/jhpratt/num-conv	https://crates.io/crates/num-conv/0.2.2
+num-derive	0.3.3	MIT OR Apache-2.0	https://github.com/rust-num/num-derive	https://crates.io/crates/num-derive/0.3.3
 num-integer	0.1.47	MIT OR Apache-2.0	https://github.com/rust-num/num-integer	https://crates.io/crates/num-integer/0.1.47
 num-iter	0.1.46	MIT OR Apache-2.0	https://github.com/rust-num/num-iter	https://crates.io/crates/num-iter/0.1.46
 num-rational	0.4.2	MIT OR Apache-2.0	https://github.com/rust-num/num-rational	https://crates.io/crates/num-rational/0.4.2
@@ -201,6 +213,7 @@ outref	0.5.2	MIT	https://github.com/Nugine/outref	https://crates.io/crates/outre
 parking	2.2.1	Apache-2.0 OR MIT	https://github.com/smol-rs/parking	https://crates.io/crates/parking/2.2.1
 parking_lot	0.12.5	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot	https://crates.io/crates/parking_lot/0.12.5
 parking_lot_core	0.9.12	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot	https://crates.io/crates/parking_lot_core/0.9.12
+paste	1.0.15	MIT OR Apache-2.0	https://github.com/dtolnay/paste	https://crates.io/crates/paste/1.0.15
 pem	4.0.0	MIT	https://github.com/jcreekmore/pem-rs.git	https://crates.io/crates/pem/4.0.0
 percent-encoding	2.3.2	MIT OR Apache-2.0	https://github.com/servo/rust-url/	https://crates.io/crates/percent-encoding/2.3.2
 pin-project-lite	0.2.19	Apache-2.0 OR MIT	https://github.com/taiki-e/pin-project-lite	https://crates.io/crates/pin-project-lite/0.2.19
@@ -213,6 +226,7 @@ portable-atomic	1.15.0	Apache-2.0 OR MIT	https://github.com/taiki-e/portable-ato
 potential_utf	0.1.6	Unicode-3.0	https://github.com/unicode-org/icu4x	https://crates.io/crates/potential_utf/0.1.6
 powerfmt	0.2.1	MIT OR Apache-2.0	https://github.com/jhpratt/powerfmt	https://crates.io/crates/powerfmt/0.2.1
 ppv-lite86	0.2.21	MIT OR Apache-2.0	https://github.com/cryptocorrosion/cryptocorrosion	https://crates.io/crates/ppv-lite86/0.2.21
+prettyplease	0.2.37	MIT OR Apache-2.0	https://github.com/dtolnay/prettyplease	https://crates.io/crates/prettyplease/0.2.37
 proc-macro2	1.0.107	MIT OR Apache-2.0	https://github.com/dtolnay/proc-macro2	https://crates.io/crates/proc-macro2/1.0.107
 prost	0.14.6	Apache-2.0	https://github.com/tokio-rs/prost	https://crates.io/crates/prost/0.14.6
 prost-derive	0.14.6	Apache-2.0	https://github.com/tokio-rs/prost	https://crates.io/crates/prost-derive/0.14.6
@@ -263,6 +277,7 @@ sha3	0.11.0	MIT OR Apache-2.0	https://github.com/RustCrypto/hashes	https://crate
 shake	0.1.0	MIT OR Apache-2.0	https://github.com/RustCrypto/XOFs	https://crates.io/crates/shake/0.1.0
 shaped-rustls	0.23.4600	Apache-2.0 OR ISC OR MIT	https://github.com/aimalygin/shaped-rustls	https://crates.io/crates/shaped-rustls/0.23.4600
 sharded-slab	0.1.7	MIT	https://github.com/hawkw/sharded-slab	https://crates.io/crates/sharded-slab/0.1.7
+shlex	1.3.0	MIT OR Apache-2.0	https://github.com/comex/rust-shlex	https://crates.io/crates/shlex/1.3.0
 shlex	2.0.1	MIT OR Apache-2.0	https://github.com/comex/rust-shlex	https://crates.io/crates/shlex/2.0.1
 signal-hook-registry	1.4.9	MIT OR Apache-2.0	https://github.com/vorner/signal-hook	https://crates.io/crates/signal-hook-registry/1.4.9
 signature	3.0.0	Apache-2.0 OR MIT	https://github.com/RustCrypto/traits	https://crates.io/crates/signature/3.0.0
@@ -278,13 +293,16 @@ sponge-cursor	0.1.0	MIT OR Apache-2.0	https://github.com/RustCrypto/utils	https:
 sqlite-wasm-rs	0.5.5	MIT	https://github.com/Spxg/sqlite-wasm-rs	https://crates.io/crates/sqlite-wasm-rs/0.5.5
 stable_deref_trait	1.2.1	MIT OR Apache-2.0	https://github.com/storyyeller/stable_deref_trait	https://crates.io/crates/stable_deref_trait/1.2.1
 subtle	2.6.1	BSD-3-Clause	https://github.com/dalek-cryptography/subtle	https://crates.io/crates/subtle/2.6.1
+syn	1.0.109	MIT OR Apache-2.0	https://github.com/dtolnay/syn	https://crates.io/crates/syn/1.0.109
 syn	2.0.119	MIT OR Apache-2.0	https://github.com/dtolnay/syn	https://crates.io/crates/syn/2.0.119
 syn	3.0.10	MIT OR Apache-2.0	https://github.com/dtolnay/syn	https://crates.io/crates/syn/3.0.10
 synstructure	0.13.2	MIT	https://github.com/mystor/synstructure	https://crates.io/crates/synstructure/0.13.2
 synstructure	0.14.0	MIT	https://github.com/mystor/synstructure	https://crates.io/crates/synstructure/0.14.0
 system-configuration-sys	0.6.0	MIT OR Apache-2.0	https://github.com/mullvad/system-configuration-rs	https://crates.io/crates/system-configuration-sys/0.6.0
 tempfile	3.27.0	MIT OR Apache-2.0	https://github.com/Stebalien/tempfile	https://crates.io/crates/tempfile/3.27.0
+thiserror	1.0.69	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	https://crates.io/crates/thiserror/1.0.69
 thiserror	2.0.21	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	https://crates.io/crates/thiserror/2.0.21
+thiserror-impl	1.0.69	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	https://crates.io/crates/thiserror-impl/1.0.69
 thiserror-impl	2.0.21	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	https://crates.io/crates/thiserror-impl/2.0.21
 thread_local	1.1.10	MIT OR Apache-2.0	https://github.com/Amanieu/thread_local-rs	https://crates.io/crates/thread_local/1.1.10
 time	0.3.55	MIT OR Apache-2.0	https://github.com/time-rs/time	https://crates.io/crates/time/0.3.55

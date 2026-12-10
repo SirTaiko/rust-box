@@ -13,10 +13,12 @@ use crate::{
 };
 
 pub(crate) struct Prepared {
+    _routes: Option<crate::platform::Routes>,
     device: AsyncDevice,
     stack: Stack,
-    runner: Runner,
-    tcp: TcpListener,
+    runner: Option<Runner>,
+    tcp: Option<TcpListener>,
+    system: Option<crate::system_stack::System>,
     udp: UdpSocket,
     mtu: usize,
 }
@@ -50,11 +52,19 @@ fn create_device(name: &str) -> io::Result<AsyncDevice> {
 }
 #[cfg(target_os = "windows")]
 fn create_device(name: &str) -> io::Result<AsyncDevice> {
-    // Automatic naming selects a new Wintun adapter, avoiding re-use of an existing device.
+    // Never pass a user-supplied alias to the tun-rs constructor: it may
+    // attach to an existing Wintun adapter. Rename only the handle we created.
+    let dll = std::env::current_exe()?.with_file_name("wintun.dll");
+    let dll = dll
+        .to_str()
+        .ok_or_else(|| invalid("invalid Wintun DLL path"))?;
+    let device = tun_rs::DeviceBuilder::new()
+        .wintun_file(dll.to_owned())
+        .build_async()?;
     if !name.is_empty() {
-        return Err(invalid("Windows TUN requires automatic adapter naming"));
+        crate::platform::rename_interface(&device, name)?;
     }
-    tun_rs::DeviceBuilder::new().build_async()
+    Ok(device)
 }
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn create_device(_: &str) -> io::Result<AsyncDevice> {
@@ -64,45 +74,144 @@ fn create_device(_: &str) -> io::Result<AsyncDevice> {
     ))
 }
 
+/// Adopt an already-open Linux L3 TUN file descriptor. The caller transfers
+/// ownership. No interface, address, MTU, DNS or routing configuration is changed.
+#[cfg(target_os = "linux")]
+pub fn adopt_linux_tun(fd: std::os::fd::OwnedFd) -> io::Result<AsyncDevice> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    // TUNGETIFF requires a writable ifreq. An unrelated fd must fail the ioctl.
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNGETIFF, &mut req) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let flags = i32::from(unsafe { req.ifr_ifru.ifru_flags }) & 0xffff;
+    if flags & (libc::IFF_TUN | libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR)
+        != libc::IFF_TUN | libc::IFF_NO_PI
+    {
+        return Err(invalid("expected a layer-3 TUN with no PI or vnet header"));
+    }
+    // The ioctl above validated the device and framing; from_fd takes sole ownership.
+    unsafe { AsyncDevice::from_fd(fd.into_raw_fd()) }
+}
 impl Prepared {
-    pub fn open(cfg: &Inbound) -> io::Result<Self> {
+    pub async fn open(cfg: &Inbound, supplied: Option<AsyncDevice>) -> io::Result<Self> {
         let mtu = usize::from(cfg.mtu);
+        // Windows sends NetBIOS to the subnet broadcast. Forwarding it as unicast
+        // can send it straight back through the same virtual interface.
+        let broadcast = cfg.address.iter().find_map(|prefix| match prefix {
+            IpNet::V4(net) if net.prefix_len() <= 30 => Some(std::net::IpAddr::V4(net.broadcast())),
+            _ => None,
+        });
         let (stack, runner, udp, tcp) = StackBuilder::default()
-            .enable_tcp(true)
+            .add_ip_filter_fn(move |source, destination| {
+                Some(*source) != broadcast && Some(*destination) != broadcast
+            })
+            .enable_tcp(cfg.stack != "system")
             .enable_udp(true)
             .tcp_recv_buffer_size(65536)
             .tcp_send_buffer_size(65536)
             .mtu(mtu)
             .build()?;
-        let device = create_device(&cfg.interface_name)?;
-        device.set_mtu(cfg.mtu)?;
-        for prefix in &cfg.address {
-            match prefix {
-                IpNet::V4(v) => device.set_network_address(v.addr(), v.prefix_len(), None)?,
-                IpNet::V6(v) => device.add_address_v6(v.addr(), v.prefix_len())?,
+        let device = if let Some(device) = supplied {
+            if device.mtu()? != cfg.mtu
+                || (!cfg.interface_name.is_empty() && device.name()? != cfg.interface_name)
+            {
+                return Err(invalid(
+                    "provided TUN name or MTU differs from configuration",
+                ));
             }
-        }
-        device.enabled(true)?;
+            #[cfg(windows)]
+            if cfg.address.iter().any(|a| a.addr().is_ipv6()) && device.mtu_v6()? != cfg.mtu {
+                return Err(invalid("provided IPv6 MTU differs"));
+            }
+            let addresses = netconfig_rs::Interface::try_from_index(device.if_index()?)
+                .and_then(|i| i.addresses())
+                .map_err(|_| io::Error::other("cannot inspect preconfigured TUN addresses"))?;
+            if cfg.address.iter().any(|a| !addresses.contains(a)) {
+                return Err(invalid("provided TUN lacks a configured address or prefix"));
+            }
+            device
+        } else {
+            let device = create_device(&cfg.interface_name)?;
+            device.set_mtu(cfg.mtu)?;
+            #[cfg(windows)]
+            if cfg.address.iter().any(|net| net.addr().is_ipv6()) {
+                device.set_mtu_v6(cfg.mtu)?;
+            }
+            for prefix in &cfg.address {
+                match prefix {
+                    IpNet::V4(v) => device.set_network_address(v.addr(), v.prefix_len(), None)?,
+                    IpNet::V6(v) => device.add_address_v6(v.addr(), v.prefix_len())?,
+                }
+            }
+            device.enabled(true)?;
+            device
+        };
+        let system = if cfg.stack == "system" {
+            Some(
+                crate::system_stack::System::bind(
+                    &cfg.address,
+                    &device.name()?,
+                    device.if_index()?,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let routes = if cfg.auto_route || cfg.dns_mode != "disabled" {
+            Some(crate::platform::Routes::install(cfg, &device)?)
+        } else {
+            None
+        };
         Ok(Self {
+            _routes: routes,
             device,
             stack,
-            runner: runner.unwrap(),
-            tcp: tcp.unwrap(),
+            runner,
+            tcp,
+            system,
             udp: udp.unwrap(),
             mtu,
         })
+    }
+    pub fn index(&self) -> io::Result<u32> {
+        self.device.if_index()
     }
     pub fn name(&self) -> io::Result<String> {
         self.device.name()
     }
     pub async fn run(self, owner: &Arc<Shared>, tag: &str) -> io::Result<()> {
         let (mut packets, mut out) = self.stack.split();
-        let mut tcp = self.tcp;
-        let mut buf = vec![0; self.mtu + 1];
+        let tcp = self.tcp;
+        // Wintun discards a packet and returns InvalidInput if the caller buffer is too
+        // small. Read the maximum L3 frame to count oversized input without losing the device.
+        let mut buf = vec![
+            0;
+            if cfg!(windows) && self.system.is_some() {
+                65_536
+            } else {
+                self.mtu + 1
+            }
+        ];
         let upload = async {
             loop {
                 let n = self.device.recv(&mut buf).await?;
+                if let Some(system) = &self.system {
+                    system.receive(n, self.mtu);
+                }
                 if n > 0 && n <= self.mtu {
+                    if let Some(system) = &self.system {
+                        match system.translate(&mut buf[..n]) {
+                            crate::system_stack::Action::Inject => {
+                                self.device.send(&buf[..n]).await?;
+                                system.sent();
+                                continue;
+                            }
+                            crate::system_stack::Action::Drop => continue,
+                            crate::system_stack::Action::Udp => {}
+                        }
+                    }
                     match packets.send(buf[..n].to_vec()).await {
                         // netstack-smoltcp reports a malformed IP frame as InvalidInput.
                         Err(e) if e.kind() == io::ErrorKind::InvalidInput => continue,
@@ -118,28 +227,61 @@ impl Prepared {
             Ok(())
         };
         let connections = async {
-            while let Some((stream, _source, dest)) = tcp.next().await {
-                let Ok(target) = Target::new(&dest.ip().to_string(), dest.port()) else {
-                    continue;
-                };
-                let Ok(slot) = owner.slots.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let ctx = owner.clone();
-                let tag = tag.to_owned();
-                owner.tasks.spawn(async move {
-                    let _slot = slot;
-                    if let Ok(flow) = ctx.flow(&tag, &target, "tcp", None).await
-                        && let Ok(remote) = flow.open_tcp().await
-                    {
-                        let _ = flow.relay(stream, remote).await;
-                    }
-                });
+            if let Some(system) = &self.system {
+                return system.run(owner, tag).await;
+            }
+            let mut tcp = tcp.ok_or_else(|| invalid("missing TCP stack"))?;
+            while let Some((stream, source, dest)) = tcp.next().await {
+                spawn_tcp(owner, tag, stream, source, dest, None);
             }
             Ok(())
         };
-        tokio::select! {r=upload=>r,r=download=>r,r=self.runner=>r,r=connections=>r,r=udp_flows(self.udp,owner,tag)=>r}
+        let runner = async {
+            match self.runner {
+                Some(runner) => runner.await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {r=upload=>r,r=download=>r,r=runner=>r,r=crate::platform::redirect(self._routes.as_ref(),owner,tag)=>r,r=connections=>r,r=udp_flows(self.udp,owner,tag)=>r}
     }
+}
+
+pub(crate) fn spawn_tcp(
+    owner: &Arc<Shared>,
+    tag: &str,
+    stream: impl crate::engine::IoStream + 'static,
+    source: SocketAddr,
+    dest: SocketAddr,
+    lease: Option<crate::system_stack::Lease>,
+) {
+    let Ok(target) = Target::new(&dest.ip().to_string(), dest.port()) else {
+        return;
+    };
+    let Ok(slot) = owner.slots.clone().try_acquire_owned() else {
+        return;
+    };
+    let ctx = owner.clone();
+    let tag = tag.to_owned();
+    owner.tasks.spawn(async move {
+        let _slot = slot;
+        let _lease = lease;
+        let mut payload = crate::sniff::TcpSource::new(async { Ok(stream) });
+        if let Ok(flow) = ctx
+            .flow_with(
+                &tag,
+                &target,
+                "tcp",
+                None,
+                Some(crate::process::Peer::tcp(source, dest)),
+                &mut payload,
+            )
+            .await
+            && let Ok(remote) = flow.open_tcp().await
+            && let Ok(stream) = payload.replay().await
+        {
+            let _ = flow.relay(stream, remote).await;
+        }
+    });
 }
 async fn udp_flows(udp: UdpSocket, owner: &Arc<Shared>, tag: &str) -> io::Result<()> {
     let (mut rx, mut tx) = udp.split();
@@ -161,12 +303,14 @@ async fn udp_flows(udp: UdpSocket, owner: &Arc<Shared>, tag: &str) -> io::Result
                 let back=back.clone();
                 let ctx=owner.clone();let tag=tag.to_owned();
                 jobs.spawn(async move{
-                    let Ok(flow)=ctx.flow(&tag,&dst,"udp",None).await else {return};
+                    let mut packets=crate::sniff::UdpPackets::new(r);
+                    let peer=crate::process::Peer{source,destination:dest,network:"udp"};
+                    let Ok(flow)=ctx.flow_with(&tag,&dst,"udp",None,Some(peer),&mut packets).await else {return};
                     let (s,mut replies)=mpsc::channel::<Packet>(4);
                     let respond=async{
                         while let Ok(Some((_,data)))=timeout(UDP_IDLE,replies.recv()).await{let _=back.try_send((data,dest,source));}
                     };
-                    tokio::select!{_=flow.cancel.cancelled()=>{},_=forward(&flow,&dst,r,s)=>{},_=respond=>{}}
+                    tokio::select!{_=flow.cancel.cancelled()=>{},_=forward(&flow,&dst,packets,s)=>{},_=respond=>{}}
                 });
             }
         }
