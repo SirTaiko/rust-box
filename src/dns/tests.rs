@@ -232,11 +232,12 @@ async fn fakeip_survives_reload_without_reassigning_live_addresses() {
     let dns = Egress::default();
     let first = Resolver::new(cfg.clone()).unwrap();
     let a = lookup_fake(&first, make_query("ONE.test.", RecordType::A), &dns).await;
-    assert_eq!(first.reverse(a).unwrap().as_deref(), Some("one.test"));
-    assert!(first.reverse("198.18.0.6".parse().unwrap()).is_err());
+    assert_eq!(first.reverse(a).await.unwrap().as_deref(), Some("one.test"));
+    assert!(first.reverse("198.18.0.6".parse().unwrap()).await.is_err());
     assert!(
         first
             .reverse("192.0.2.1".parse().unwrap())
+            .await
             .unwrap()
             .is_none()
     );
@@ -253,7 +254,10 @@ async fn fakeip_survives_reload_without_reassigning_live_addresses() {
         a,
         lookup_fake(&restarted, make_query("one.test.", RecordType::A), &dns).await
     );
-    assert_eq!(restarted.reverse(b).unwrap().as_deref(), Some("b.test"));
+    assert_eq!(
+        restarted.reverse(b).await.unwrap().as_deref(),
+        Some("b.test")
+    );
     let nodata = restarted
         .exchange(&make_query("one.test.", RecordType::HTTPS), "Rule", &dns)
         .await
@@ -276,11 +280,17 @@ async fn fakeip_survives_reload_without_reassigning_live_addresses() {
             .await
             .is_err()
     );
-    assert_eq!(restarted.reverse(a).unwrap().as_deref(), Some("one.test"));
+    assert_eq!(
+        restarted.reverse(a).await.unwrap().as_deref(),
+        Some("one.test")
+    );
     drop(restarted);
     cfg.servers[1].inet4_range = Some("198.18.0.8/29".parse().unwrap());
     assert!(Resolver::new(cfg).is_err());
     assert!(!cache.exists());
+    let mut marker = sidecar.as_os_str().to_owned();
+    marker.push(".owner");
+    std::fs::remove_file(marker).unwrap();
     std::fs::remove_file(sidecar).unwrap();
 }
 

@@ -37,6 +37,9 @@ async fn socks(proxy: SocketAddr, address: Ipv4Addr, port: u16) -> io::Result<Tc
 struct DbFile(PathBuf);
 impl Drop for DbFile {
     fn drop(&mut self) {
+        let mut marker = self.0.as_os_str().to_owned();
+        marker.push(".owner");
+        let _ = std::fs::remove_file(marker);
         let _ = std::fs::remove_file(&self.0);
     }
 }

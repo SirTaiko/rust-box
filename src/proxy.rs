@@ -86,9 +86,11 @@ pub(crate) async fn serve(
                             let (mut r, mut w) = tcp.into_split();
                             let (tx, rx) = mpsc::channel(4);
                             let (back, mut result) = mpsc::channel::<Packet>(4);
+                            let idle = crate::datagram::AssociationIdle::new();
                             let up = async {
                                 loop {
-                                    let d = timeout(UDP_IDLE, vless::read_packet(&mut r)).await??;
+                                    let d = vless::read_packet(&mut r).await?;
+                                    idle.record_packet();
                                     tx.send((dst.clone(), d))
                                         .await
                                         .map_err(|_| invalid("UDP handler closed"))?;
@@ -96,11 +98,12 @@ pub(crate) async fn serve(
                             };
                             let down = async {
                                 while let Some((_, data)) = result.recv().await {
+                                    idle.record_packet();
                                     vless::write_packet(&mut w, &data).await?;
                                 }
                                 Ok(())
                             };
-                            tokio::select! {r=up=>r,r=down=>r,_=dispatch(shared,&inbound.tag,peer,rx,back)=>Ok(())}
+                            tokio::select! {r=up=>r,r=down=>r,_=idle.expired()=>Ok(()),_=dispatch(shared,&inbound.tag,peer,rx,back)=>Ok(())}
                         }
                     }
                 }

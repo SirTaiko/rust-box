@@ -123,6 +123,8 @@ def server_hello(record):
 class HelloTrace:
     def __init__(self):
         self.clients = []
+        self.first_session_id = None
+        self.retry_identity_matches = True
         self.servers = []
         self.parse_error = None
 
@@ -151,6 +153,12 @@ class HelloTrace:
                         message = bytes(handshake[:length])
                         del handshake[:length]
                         if client and message[0] == 1:
+                            # Check the first and retry session IDs in memory; never print them.
+                            session_id = message[39:39 + message[38]]
+                            if self.first_session_id is None:
+                                self.first_session_id = session_id
+                            else:
+                                self.retry_identity_matches &= session_id == self.first_session_id
                             self.clients.append(hello_shape(message))
                         if not client and message[0] == 2:
                             reply = server_hello(message)
@@ -213,6 +221,9 @@ async def relay(reader, writer):
 async def echo(reader, writer):
     try:
         await relay(reader, writer)
+    except (ConnectionResetError, BrokenPipeError):
+        # The REALITY peers deliberately disconnect the cover on auth and negative trials.
+        pass
     finally:
         writer.close()
 
@@ -318,7 +329,8 @@ async def traffic(local_port, clear, encrypted, udp, tls_client):
         w.close()
 
 
-async def run(native, reference):
+async def run(native, reference, retry_curve="P-384"):
+    curve_name, group, key_len = {"P-384": ("secp384r1", 24, 97), "P-256": ("prime256v1", 23, 65)}[retry_curve]
     with tempfile.TemporaryDirectory() as work:
         work = pathlib.Path(work)
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -369,7 +381,7 @@ async def run(native, reference):
                 retry_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 retry_tls.load_cert_chain(work / "cert", work / "key")
                 retry_tls.minimum_version = retry_tls.maximum_version = ssl.TLSVersion.TLSv1_3
-                retry_tls.set_ecdh_curve("secp384r1")
+                retry_tls.set_ecdh_curve(curve_name)
                 retry_tls.set_alpn_protocols(["h2", "http/1.1"])
                 retry_origin = await listener(echo, retry_tls)
                 cover_captures = []
@@ -463,9 +475,13 @@ async def run(native, reference):
                         await asyncio.to_thread(ordinary_tls, client_tls, tap)
                         ordinary = captures[pos]
                         assert ordinary.parse_error is None
-                        assert ordinary.servers == [(True, 24, False), (False, 24, False)]
-                        assert len(ordinary.clients) == 2 and ordinary.clients[1][3][51] == [(24, 97)]
+                        if group in [g for g, _ in ordinary.clients[0][3][51]]:
+                            assert ordinary.servers == [(False, group, False)]
+                        else:
+                            assert ordinary.servers == [(True, group, False), (False, group, False)]
+                            assert len(ordinary.clients) == 2 and ordinary.clients[1][3][51] == [(group, key_len)]
                         for browser in ["chrome", "firefox"]:
+                            expected_retry = None
                             for client in (reference, native):
                                 trial = copy.deepcopy(cfg)
                                 trial["outbounds"][0]["tls"]["utls"]["fingerprint"] = browser
@@ -477,18 +493,26 @@ async def run(native, reference):
                                 outside = captures[external:]
                                 inside = cover_captures[internal:]
                                 assert all(t.parse_error is None for t in outside + inside)
-                                assert outside and any(reply[:2] == (True, 24) for t in inside for reply in t.servers)
+                                assert outside and any(reply[1] == group for t in inside for reply in t.servers)
                                 for t in outside:
                                     fields = t.clients[0][3]
-                                    assert 24 in fields[10] and 24 not in [g for g, _ in fields[51]]
+                                    assert group in fields[10]
+                                    if group in [g for g, _ in fields[51]]:
+                                        assert len(t.clients) == 1 and t.servers == [(False, group, False)]
+                                        continue
+                                    assert t.servers == [(True, group, False), (False, group, False)], t.servers
+                                    assert len(t.clients) == 2 and t.clients[1][3][51] == [(group, key_len)]
+                                    assert t.retry_identity_matches and t.clients[0][1] == t.clients[1][1]
+                                    sid, ciphers, exts, fields = t.clients[1]
+                                    order = sorted(map(str, exts)) if browser == "chrome" else exts
+                                    normalized = (sid, ciphers, order, fields)
                                     if client == reference:
-                                        assert t.servers == [(True, 24, False), (False, 24, False)]
-                                        assert len(t.clients) == 2 and t.clients[1][3][51] == [(24, 97)]
+                                        expected_retry = normalized
                                     else:
-                                        assert t.servers == [(True, 24, False)] and len(t.clients) == 1
+                                        assert normalized == expected_retry, (browser, "retry hello shape")
                                 assert not denied_calls, "unsupported cover opened a VLESS destination"
                                 print(f"{server.name} server/{client.name}/{browser}: "
-                                      f"P-384 HRR, {len(outside[0].clients)} ClientHello, no VLESS payload")
+                                      f"{retry_curve} cover, {len(outside[0].clients)} ClientHello, no VLESS payload")
         finally:
             udp.close()
 
@@ -497,5 +521,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=pathlib.Path)
     parser.add_argument("sing_box", type=pathlib.Path)
+    parser.add_argument("--retry-curve", choices=("P-256", "P-384"), default="P-384")
     args = parser.parse_args()
-    asyncio.run(run(args.native.resolve(), args.sing_box.resolve()))
+    asyncio.run(run(args.native.resolve(), args.sing_box.resolve(), args.retry_curve))

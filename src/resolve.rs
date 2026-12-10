@@ -205,13 +205,7 @@ pub(crate) async fn dial_proxy(
             ))
         }
         "vless" => out.dial_vless(ctx, target, vless::Command::Tcp).await,
-        "hysteria2" => Ok(Box::new(
-            ctx.snapshot
-                .hy(ctx, out)
-                .await?
-                .open_tcp(&target.authority())
-                .await?,
-        )),
+        "hysteria2" => Ok(Box::new(ctx.snapshot.hy_tcp(ctx, out, target).await?)),
         _ => Err(invalid("unsupported TCP outbound")),
     }
 }
@@ -311,7 +305,7 @@ impl DnsDial for Context {
                 }
             }
             "hysteria2" => {
-                let mut udp = self.snapshot.hy(self, out).await?.open_udp()?;
+                let mut udp = self.snapshot.hy_udp(self, out).await?;
                 udp.send(&dst.authority(), request)?;
                 let (source, reply) = udp.recv().await?;
                 if source.parse::<SocketAddr>().ok() != Some(destination) {

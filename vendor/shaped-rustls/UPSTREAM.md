@@ -1,0 +1,7 @@
+# Source and local changes
+
+This fork uses the published `shaped-rustls 0.23.4600` library, upstream revision [474a31b7cb158a681970d048734abc7d7b4d1adc](https://github.com/aimalygin/shaped-rustls/tree/474a31b7cb158a681970d048734abc7d7b4d1adc/rustls). SHA-256 of the .crate archive is `bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`. Original license files and source headers are retained.
+
+The local feature `mvpn-reality-hrr` in Cargo.toml enables a narrowly scoped change in `src/client/hs.rs`. When a customizer has supplied both a fixed X25519 share and a session-ID finalizer, it keeps the finalized session ID on retry. For an advertised P-256/P-384 not already shared it uses rustls's normal fresh retry key exchange. The TLS transcript, provider signature checks, certificate verifier and delivery of application data remain in the normal authenticated handshake. A request to repeat an offered share is rejected even when accompanied by a cookie. Builds without the feature retain the upstream fixed-share restriction. The public package is marked publish = false here.
+
+Both browser profiles, ordinary authenticated traffic, unauthenticated cover, and the P-384-only cover are exercised in `tests/vless_vision_interop.py`. The external consumer selects this source in its workspace patch table so the upstream transport and embedding library use the same Cargo package instance.

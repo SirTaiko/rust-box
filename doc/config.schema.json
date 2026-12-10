@@ -73,6 +73,35 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 253
+                  },
+                  "migration": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "legacy_inet4_ranges": {
+                        "type": "array",
+                        "maxItems": 256,
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 18
+                        }
+                      },
+                      "rotate_from": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 18
+                      },
+                      "reserve_inet4_ranges": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 18
+                        }
+                      }
+                    }
                   }
                 },
                 "additionalProperties": false,

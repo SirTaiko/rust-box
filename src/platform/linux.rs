@@ -38,19 +38,35 @@ const MARK_MASK: u32 = 0xffff0000;
 fn mark(index: u32) -> u32 {
     MARK_PREFIX | (index & !MARK_MASK)
 }
+pub(super) fn udp_path(peer: SocketAddr, tun: Option<u32>) -> io::Result<NetworkPath> {
+    let own = tun.filter(|i| *i != 0 && !peer.ip().is_loopback());
+    let path = egress::path(peer.ip(), own.map(mark).unwrap_or(0))?;
+    if own == Some(path.interface) {
+        return Err(invalid("egress route re-enters its own TUN interface"));
+    }
+    Ok(path)
+}
+
 pub(super) fn protect(socket: &Socket, peer: SocketAddr, index: u32) -> io::Result<()> {
     if peer.ip().is_loopback() {
         return Ok(());
     }
-    let socket_mark = if index == 0 { 0 } else { mark(index) };
-    let chosen = egress::output_interface(peer.ip(), socket_mark)?;
+    protect_path(socket, peer, index, udp_path(peer, Some(index))?)
+}
+pub(super) fn protect_path(
+    socket: &Socket,
+    peer: SocketAddr,
+    index: u32,
+    path: NetworkPath,
+) -> io::Result<()> {
+    if peer.ip().is_loopback() {
+        return Ok(());
+    }
     if index == 0 {
-        return egress::bind_interface(socket, chosen);
+        egress::bind_interface(socket, path.interface)
+    } else {
+        socket.set_mark(mark(index))
     }
-    if chosen == index {
-        return Err(invalid("egress route re-enters its own TUN interface"));
-    }
-    socket.set_mark(socket_mark)
 }
 
 pub(super) fn protect_dns_link(socket: &Socket, tun: u32, link: u32) -> io::Result<()> {

@@ -8,6 +8,29 @@ use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time::timeout};
 
 pub(crate) type Packet = (Target, Vec<u8>);
 
+/// Both halves share one deadline; checking it never cancels a partial TCP frame.
+pub(crate) struct AssociationIdle(std::sync::Mutex<tokio::time::Instant>);
+
+impl AssociationIdle {
+    pub fn new() -> Self {
+        Self(std::sync::Mutex::new(tokio::time::Instant::now()))
+    }
+
+    pub fn record_packet(&self) {
+        *self.0.lock().unwrap() = tokio::time::Instant::now();
+    }
+
+    pub async fn expired(&self) {
+        loop {
+            let deadline = *self.0.lock().unwrap() + UDP_IDLE;
+            if deadline <= tokio::time::Instant::now() {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
+
 /// One bounded worker per destination. Every new mapping is routed independently.
 pub(crate) async fn dispatch(
     shared: &Arc<Shared>,
@@ -31,7 +54,7 @@ pub(crate) async fn dispatch(
                 workers.spawn(async move{
                     let mut packets=crate::sniff::UdpPackets::new(recv);
                     let Ok(flow)=owner.flow_with(&tag,&dst,"udp",None,peer,&mut packets).await else{return};
-                    tokio::select!{_=flow.cancel.cancelled()=>{},_=forward(&flow,&dst,packets,responses)=>{}}
+                    tokio::select!{_=flow.cancel.cancelled()=>{},_=forward(&flow,&dst,packets,responses,None)=>{}}
                 });
             }
         }
@@ -43,6 +66,7 @@ pub(crate) async fn forward(
     dst: &Target,
     mut recv: crate::sniff::UdpPackets,
     send: mpsc::Sender<Packet>,
+    ptb: Option<mpsc::Sender<(Vec<u8>, usize)>>,
 ) -> io::Result<()> {
     let Some(out) = flow.out() else {
         while let Some(q) = timeout(UDP_IDLE, recv.recv()).await? {
@@ -87,20 +111,39 @@ pub(crate) async fn forward(
             })
             .await??;
             let source = socket.peer_addr()?;
+            let v6 = source.is_ipv6();
+            let mut fragmentation = None;
             let source = Target::new(&source.ip().to_string(), source.port())?;
             let mut buf = vec![0; 65535];
             loop {
                 tokio::select! {
                     _=tokio::time::sleep(UDP_IDLE)=>break,
-                    dat=recv.recv()=>{let Some(d)=dat else{break};socket.send(&d).await?;flow.shared.totals.sent(d.len());flow.bytes.sent(d.len());}
-                    n=socket.recv(&mut buf)=>{let n=n?;flow.shared.totals.received(n);flow.bytes.received(n);let _=send.try_send((source.clone(),buf[..n].to_vec()));}
+                    dat=recv.recv_record()=>{
+                        let Some((d,quote))=dat else{break};
+                        if let Some(ref q)=quote && fragmentation!=Some(q.can_fragment){
+                            crate::tun::direct_mtu::fragmentation(&socket,v6,q.can_fragment)?;
+                            fragmentation=Some(q.can_fragment);
+                        }
+                        if let Err(error)=socket.send(&d).await {
+                            if let Some(report)=ptb.as_ref() && crate::tun::direct_mtu::too_large(&error) {
+                                if let Some(q)=quote && let Some(mtu)=crate::tun::direct_mtu::inner_limit(&socket,v6,&q,d.len()){
+                                    let _=report.try_send((q.bytes,mtu));
+                                }
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                        flow.shared.totals.sent(d.len());flow.bytes.sent(d.len());
+                    }
+                    n=socket.recv(&mut buf)=>{
+                        // A delayed error is not proof about a particular request.
+                        if ptb.is_some() && n.as_ref().is_err_and(crate::tun::direct_mtu::too_large){continue;}
+                        let n=n?;flow.shared.totals.received(n);flow.bytes.received(n);let _=send.try_send((source.clone(),buf[..n].to_vec()));}
                 }
             }
         }
         "hysteria2" => {
-            let mut session = timeout(DEADLINE, flow.snapshot.hy(&flow.context, out))
-                .await??
-                .open_udp()?;
+            let mut session = timeout(DEADLINE, flow.snapshot.hy_udp(&flow.context, out)).await??;
             loop {
                 tokio::select! {
                     _=tokio::time::sleep(UDP_IDLE)=>break,
@@ -117,9 +160,11 @@ pub(crate) async fn forward(
             .await??;
             let xudp = out.tls.reality.is_some();
             let (mut r, mut w) = tokio::io::split(stream);
+            let idle = AssociationIdle::new();
             let upload = async {
                 let mut first = true;
-                while let Some(d) = timeout(UDP_IDLE, recv.recv()).await? {
+                while let Some(d) = recv.recv().await {
+                    idle.record_packet();
                     if xudp {
                         vless::reality::write_xudp(&mut w, &dst.host, dst.port, &d, first).await?;
                         first = false;
@@ -138,6 +183,7 @@ pub(crate) async fn forward(
                     } else {
                         (None, vless::read_packet(&mut r).await?)
                     };
+                    idle.record_packet();
                     let source = match source {
                         Some((host, port)) => Target::new(&host, port)?,
                         None => dst.clone(),
@@ -147,9 +193,32 @@ pub(crate) async fn forward(
                     let _ = send.try_send((source, bytes));
                 }
             };
-            tokio::select! {r=upload=>return r,r=download=>return r}
+            tokio::select! {r=upload=>return r,r=download=>return r,_=idle.expired()=>return Ok(())}
         }
         _ => return Err(invalid("unsupported UDP outbound")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_postpones_the_existing_timer_then_real_inactivity_expires() {
+        let idle = AssociationIdle::new();
+        let expiry = idle.expired();
+        tokio::pin!(expiry);
+        let half = UDP_IDLE / 2;
+        for _ in 0..3 {
+            assert!(timeout(half, &mut expiry).await.is_err());
+            idle.record_packet();
+        }
+        let start = tokio::time::Instant::now();
+        timeout(UDP_IDLE + Duration::from_secs(1), expiry)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), UDP_IDLE);
+    }
 }

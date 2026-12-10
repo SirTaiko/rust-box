@@ -1,11 +1,13 @@
 use crate::{Stream, UdpSession, deadline, invalid, transport, udp::Router, valid_password, wire};
 use bytes::Bytes;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use quinn::{Connection, Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
 use std::{
+    collections::HashSet,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -103,26 +105,73 @@ impl ClientConfig {
     pub async fn connect(&self) -> io::Result<Client> {
         deadline(async {
             let peers = lookup_host((self.server.as_str(), self.port)).await?;
-            let mut last = invalid("no Hysteria2 server address");
-            for peer in peers {
-                match self.connect_addr(peer).await {
-                    Ok(client) => return Ok(client),
-                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Err(err),
-                    Err(err) => last = err,
-                }
-            }
-            Err(last)
+            let (client, _, ()) = self
+                .connect_candidates(peers.map(|addr| (addr, ())), |peer, _| {
+                    let local = if peer.is_ipv4() {
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                    } else {
+                        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                    };
+                    let socket = std::net::UdpSocket::bind((local, 0))?;
+                    socket.set_nonblocking(true)?;
+                    Ok(socket)
+                })
+                .await?;
+            Ok(client)
         })
         .await
     }
 
-    async fn connect_addr(&self, peer: SocketAddr) -> io::Result<Client> {
-        let local = match peer {
-            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    /// Authenticate against resolved addresses in preference order. A second attempt
+    /// starts after 250 ms if the first is silent. The socket factory runs only for
+    /// attempted addresses; its context identifies the actual winning protected path.
+    pub async fn connect_candidates<T, F>(
+        &self,
+        candidates: impl IntoIterator<Item = (SocketAddr, T)>,
+        prepare: F,
+    ) -> io::Result<(Client, SocketAddr, T)>
+    where
+        F: Fn(SocketAddr, &T) -> io::Result<std::net::UdpSocket>,
+    {
+        let dial = async {
+            let mut seen = HashSet::new();
+            let mut peers = candidates
+                .into_iter()
+                .filter(|(peer, _)| seen.insert(*peer))
+                .peekable();
+            let attempt = |(peer, context)| {
+                let socket = prepare(peer, &context);
+                async move {
+                    let client = self.connect_on(peer, socket?).await?;
+                    Ok::<_, io::Error>((client, peer, context))
+                }
+            };
+            let mut pending = FuturesUnordered::new();
+            let delay = std::time::Duration::from_millis(250);
+            let mut next = tokio::time::Instant::now();
+            let mut last = invalid("no reachable QUIC endpoint");
+            loop {
+                if pending.is_empty() {
+                    let Some(peer) = peers.next() else {
+                        return Err(last);
+                    };
+                    pending.push(attempt(peer));
+                    next = tokio::time::Instant::now() + delay;
+                }
+                tokio::select! {
+                    Some(result) = pending.next() => match result {
+                        Ok(connected) => return Ok(connected),
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+                        Err(e) => last = e,
+                    },
+                    _ = tokio::time::sleep_until(next), if pending.len() < 2 && peers.peek().is_some() => {
+                        if let Some(peer) = peers.next() { pending.push(attempt(peer)); }
+                        next = tokio::time::Instant::now() + delay;
+                    }
+                }
+            }
         };
-        let endpoint = Endpoint::client((local, 0).into())?;
-        self.connect_endpoint(peer, endpoint).await
+        deadline(dial).await
     }
 
     /// Use a socket already bound by an embedding application's network policy.
@@ -143,7 +192,12 @@ impl ClientConfig {
     async fn connect_endpoint(&self, peer: SocketAddr, endpoint: Endpoint) -> io::Result<Client> {
         let rate_switch = Arc::new(crate::congestion::Rate::new(self.bbr_profile));
         let mut quic_config = self.config.clone();
-        quic_config.transport_config(transport(rate_switch.clone()));
+        let mut transport = transport(rate_switch.clone());
+        // Keep quiet, live TCP streams usable and bound detection of a peer
+        // which vanished without sending a QUIC CONNECTION_CLOSE.
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
+        transport.max_idle_timeout(Some(quinn::VarInt::from_u32(8_000).into()));
+        quic_config.transport_config(Arc::new(transport));
         let conn = endpoint
             .connect_with(quic_config, peer, &self.server_name)
             .map_err(io::Error::other)?

@@ -132,7 +132,7 @@ impl Server {
                         peers.spawn(async move {
                             let rate = Arc::new(crate::congestion::Rate::new(config.bbr_profile));
                             let mut quic = config.crypto.clone();
-                            quic.transport = transport(rate.clone());
+                            quic.transport = Arc::new(transport(rate.clone()));
                             let connecting = conn.accept_with(Arc::new(quic)).map_err(io::Error::other)?;
                             let conn = deadline(async { connecting.await.map_err(io::Error::other) }).await?;
                             serve_peer(conn, config, rate, sender).await

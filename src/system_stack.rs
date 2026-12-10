@@ -8,6 +8,7 @@ mod table;
 use crate::{engine::Shared, wire::invalid};
 use ipnet::IpNet;
 use packet::{DropReason, Frame, Tuple};
+pub(crate) use packet::{safe_v4_options, safe_v6_options};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
@@ -91,6 +92,17 @@ fn pairs(prefixes: &[IpNet]) -> io::Result<Vec<Pair>> {
         ));
     }
     Ok(families)
+}
+
+/// ICMP injected into the host must originate on the peer side. Using the
+/// host's own TUN address as an incoming router source is rejected on Linux.
+pub(crate) fn control_peer(prefixes: &[IpNet], v6: bool) -> Option<IpAddr> {
+    let family: Vec<_> = prefixes
+        .iter()
+        .copied()
+        .filter(|n| n.addr().is_ipv6() == v6)
+        .collect();
+    pairs(&family).ok()?.first().map(|p| p.peer)
 }
 
 pub(crate) fn validate_addresses(prefixes: &[IpNet]) -> io::Result<()> {
@@ -178,6 +190,41 @@ impl System {
         Ok(system)
     }
 
+    pub fn local_peer(&self, address: IpAddr) -> bool {
+        self.v4
+            .iter()
+            .chain(&self.v6)
+            .any(|f| f.pair.peer == address || f.pair.local == address)
+    }
+
+    /// The kernel will validate the quoted TCP sequence. Never create a NAT
+    /// entry from an ICMP error or forward it to a retired synthetic port.
+    pub fn translated_quote(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+    ) -> Option<(SocketAddr, SocketAddr)> {
+        let f = if src.is_ipv4() {
+            self.v4.as_ref()?
+        } else {
+            self.v6.as_ref()?
+        };
+        let table = f.table.lock().unwrap();
+        if src.ip() == f.pair.peer && dst == f.addr {
+            let reverse = table.reverse(src.port())?;
+            let tuple = Tuple {
+                source: reverse.destination,
+                destination: reverse.source,
+            };
+            table.active_port(tuple)?;
+            return Some((tuple.source, tuple.destination));
+        }
+        let port = table.active_port(Tuple {
+            source: dst,
+            destination: src,
+        })?;
+        Some((f.addr, SocketAddr::new(f.pair.peer, port)))
+    }
     pub fn receive(&self, len: usize, mtu: usize) {
         self.diagnostics.receive(len, mtu);
     }

@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 bytes = "1"
 fastrand = "2"
+futures-util = "0.3"
 h3 = { package = "htrio-h3", version = "=0.0.11" }
 h3-quinn = { package = "htrio-h3-quinn", version = "=0.0.13" }
 http = "1"

@@ -26,7 +26,8 @@ pub(crate) const UDP_IDLE: Duration = Duration::from_secs(60);
 pub(crate) trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
 pub(crate) type Stream = Box<dyn IoStream>;
-type Pool = (hy::ClientConfig, tokio::sync::Mutex<Option<hy::Client>>);
+mod hysteria_pool;
+use hysteria_pool::Pool;
 
 pub(crate) struct Snapshot {
     pub refresh_tasks: TaskTracker,
@@ -66,7 +67,7 @@ impl Snapshot {
             .filter(|o| o.kind == "hysteria2")
             .map(|o| {
                 let client = o.hy_client()?;
-                Ok((o.tag.clone(), (client, tokio::sync::Mutex::new(None))))
+                Ok((o.tag.clone(), Pool::new(client)))
             })
             .collect::<io::Result<_>>()?;
         let groups = cfg
@@ -100,37 +101,35 @@ impl Snapshot {
     pub async fn tcp(&self, peers: &[SocketAddr]) -> io::Result<TcpStream> {
         self.egress.tcp(peers, Default::default()).await
     }
-    pub async fn hy(
+    pub async fn hy_tcp(
         &self,
         ctx: &crate::resolve::Context,
         out: &Outbound,
-    ) -> io::Result<hy::Client> {
-        let (cfg, lock) = &self.clients[&out.tag];
-        let mut current = lock.lock().await;
-        if let Some(client) = current.as_ref().filter(|c| !c.is_closed()) {
-            return Ok(client.clone());
-        }
-        let peers = ctx.endpoint_ips(out).await?;
-        let mut last = invalid("no reachable QUIC endpoint");
-        for ip in peers {
-            let peer = SocketAddr::new(ip, out.server_port);
-            let socket = match self.egress.udp(peer) {
-                Ok(s) => s,
-                Err(e) => {
-                    last = e;
-                    continue;
-                }
-            };
-            match cfg.connect_on(peer, socket).await {
-                Ok(client) => {
-                    *current = Some(client.clone());
-                    return Ok(client);
-                }
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
-                Err(e) => last = e,
+        target: &Target,
+    ) -> io::Result<hy::Stream> {
+        let pool = &self.clients[&out.tag];
+        let client = pool.acquire(ctx, out).await?;
+        let destination = target.authority();
+        match client.open_tcp(&destination).await {
+            Err(e) if client.is_closed() && e.kind() != io::ErrorKind::ConnectionRefused => {
+                // Opening the stream sends only the destination, never caller payload.
+                pool.acquire(ctx, out).await?.open_tcp(&destination).await
             }
+            result => result,
         }
-        Err(last)
+    }
+
+    pub async fn hy_udp(
+        &self,
+        ctx: &crate::resolve::Context,
+        out: &Outbound,
+    ) -> io::Result<hy::UdpSession> {
+        let pool = &self.clients[&out.tag];
+        let client = pool.acquire(ctx, out).await?;
+        match client.open_udp() {
+            Err(_) if client.is_closed() => pool.acquire(ctx, out).await?.open_udp(),
+            result => result,
+        }
     }
 }
 impl Outbound {
@@ -493,7 +492,7 @@ impl Shared {
             let ctx = self.live.lock().unwrap().context();
             let mut target = dst.clone();
             if let (Ok(ip), Some(resolver)) = (dst.host.parse(), &ctx.snapshot.resolver)
-                && let Some(host) = resolver.reverse(ip)?
+                && let Some(host) = resolver.reverse(ip).await?
             {
                 target.host = host;
             }
@@ -1093,8 +1092,8 @@ impl Engine {
         self.shared.tasks.close();
         self.shared.tasks.wait().await;
         let snapshot = self.shared.live.lock().unwrap().snapshot.clone();
-        for (_, client) in snapshot.clients.values() {
-            client.lock().await.take();
+        for pool in snapshot.clients.values() {
+            pool.clear();
         }
     }
 }

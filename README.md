@@ -44,7 +44,17 @@ curl --noproxy '' --proxy socks5h://127.0.0.1:1080 http://127.0.0.1:18080/
 
 ### Встраивание
 
-В Cargo.toml приложения добавьте `mvpn-core = { path = "../rust-box" }`. `Config::parse` и `Engine::start` используют тот же валидатор и те же транспорты, что и CLI. Приложение управляет runtime, логированием и временем жизни экземпляров. [Рабочий пример](examples/embed.rs)
+При использовании checkout или Git submodule добавьте зависимость и укажите исправленный TLS-пакет в **корневом** Cargo.toml потребителя. Пути ниже отсчитываются от workspace приложения.
+
+```toml
+[dependencies]
+mvpn-core = { path = "../rust-box" }
+
+[patch.crates-io]
+shaped-rustls = { path = "../rust-box/vendor/shaped-rustls" }
+```
+
+Cargo применяет таблицу patch из корневого workspace. Обязательная feature `mvpn-reality-hrr` проверяет выбор нужной версии при сборке. CLI уже содержит этот patch в своём workspace. Приложение управляет runtime, логированием и временем жизни экземпляров. [Рабочий пример](examples/embed.rs) · [Происхождение TLS-пакета](vendor/shaped-rustls/UPSTREAM.md)
 
 ```rust
 use mvpn_core::{Config, Engine};
@@ -68,7 +78,7 @@ async fn run_service(json: &str) -> Result<(), Box<dyn std::error::Error>> {
 | Правила | Упорядоченные route/resolve/reject и логические условия, process_name, домен, regex, суффикс, CIDR и IP-наборы GeoIP .srs. Sniff распознаёт DNS, HTTP, TLS и QUIC Initial. [Поведение и поддержанные варианты SRS](doc/routing.md) |
 | Выбор выхода | Selector, прерывание соединений по настройке. URLTest для конечных TCP-совместимых выходов делает HTTP(S) HEAD, учитывает интервал, допуск по задержке, простой и DNS каждой пробы. Rust API даёт результаты по выходам. |
 | DNS | UDP, TCP, DoT, DoH, системное разрешение адресов, hijack TCP/UDP DNS, постоянный IPv4 FakeIP и обратная подстановка домена. [Точные условия](doc/dns.md) |
-| TUN | Проверены Linux TUN и Windows Wintun, автоматические и ручные маршруты, исключения, системный DNS, строгая маршрутизация и очистка. Поддержаны стеки `smoltcp` и `system`. [Сетевая политика](doc/network-policy.md) · [Проверки Windows](doc/windows.md) |
+| TUN | Проверены Linux TUN и Windows Wintun, автоматические и ручные маршруты, исключения, системный DNS, строгая маршрутизация и очистка. Поддержаны стеки `smoltcp` и `system`. [Сетевая политика](doc/network-policy.md) · [MTU, фрагментация и ICMP](doc/mtu.md) · [Проверки Windows](doc/windows.md) |
 | Горячее применение | `apply_revision` сравнивает ожидаемую ревизию. Прежние потоки сохраняют снимок своего маршрута. Изменение listeners, TUN, идентичности FakeIP-хранилища или уровня логирования требует перезапуска. В Unix CLI перечитывает файл по SIGHUP. |
 
 Совместимость относится к перечисленным полям и проверенным сценариям. Поддерживаются закреплённые профили Hysteria2 BBR и согласованная скорость Brutal. Интеграция с приложением, его управляющий API, OpenConnect и Zapret2 выделены в отдельные этапы. [Матрица требований](doc/parity.md) · [Исходный документ](doc/native-vpn-core-codex-prompt.md)
@@ -86,15 +96,20 @@ python3 tests/check_consumer.py
 
 Для Windows предусмотрены [отдельные команды проверки Wintun и системной политики](doc/windows.md). Исходники и тесты Linux-помощника приведены в [описании TUN](doc/network-policy.md).
 
-Для межоперабельности нужен оригинальный исполняемый файл sing-box, Python 3.11+ и OpenSSL. Повторите команды для каждой версии. Тесты создают синтетические реквизиты и слушают только loopback. Тест TUN запускается в новом Linux network namespace.
+Для межоперабельности нужен оригинальный исполняемый файл sing-box, Python 3.11+ и OpenSSL. Повторите команды для каждой версии. Тесты создают синтетические реквизиты. Сценарии со сменой маршрутов и MTU выполняются в изолированных сетевых пространствах Linux.
 
 ```bash
 export SING_BOX_BIN=/абсолютный/путь/к/sing-box
 export MVPN_CORE_BIN="$PWD/target/release/mvpn-core"
 python3 tests/vless_vision_interop.py "$MVPN_CORE_BIN" "$SING_BOX_BIN"
+python3 tests/vless_udp_idle.py "$MVPN_CORE_BIN" "$SING_BOX_BIN"
+python3 tests/fakeip_handoff.py --core "$MVPN_CORE_BIN" --sing-box "$SING_BOX_BIN"
+python3 tests/hysteria_recovery.py "$MVPN_CORE_BIN" "$SING_BOX_BIN" --loopback
 cargo test --locked -p mvpn-hysteria2 --test sing_box -- --ignored --test-threads=1
 cargo test --locked -p mvpn-core --test dns_sing_box -- --ignored
 sudo unshare --net python3 tests/linux_tun.py "$MVPN_CORE_BIN" "$SING_BOX_BIN"
+sudo unshare --net python3 tests/linux_pmtu.py "$MVPN_CORE_BIN" "$SING_BOX_BIN"
+sudo unshare --net python3 tests/hysteria_recovery.py "$MVPN_CORE_BIN" "$SING_BOX_BIN"
 ```
 
 Отдельно доступны [отчёт о проверке](doc/verification.md), [измерения loopback](doc/measurements.md), [архитектура и ограничения](doc/architecture.md) и [учёт лицензий](doc/licenses.md).

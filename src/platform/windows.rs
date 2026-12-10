@@ -242,14 +242,57 @@ fn adapters(tun_index: u32) -> io::Result<Vec<Adapter>> {
     ))
 }
 
-pub(super) fn protect(socket: &Socket, peer: SocketAddr, tun_index: u32) -> io::Result<()> {
-    if peer.ip().is_loopback() {
-        return Ok(());
+fn route_ip(address: &SOCKADDR_INET) -> Option<IpAddr> {
+    // The address family is the union discriminator in IP Helper's selected route.
+    unsafe {
+        match address.si_family {
+            AF_INET => Some(Ipv4Addr::from(address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()).into()),
+            AF_INET6 => Some(Ipv6Addr::from(address.Ipv6.sin6_addr.u.Byte).into()),
+            _ => None,
+        }
     }
+}
+
+pub(super) fn udp_path(peer: SocketAddr, tun: Option<u32>) -> io::Result<super::NetworkPath> {
     let mut address = sockaddr(peer.ip());
     if let SocketAddr::V6(v6) = peer {
         address.Ipv6.Anonymous.sin6_scope_id = v6.scope_id();
     }
+    let best_on = |index: u32| {
+        let mut route = MIB_IPFORWARD_ROW2::default();
+        let mut source = SOCKADDR_INET::default();
+        let status = unsafe {
+            GetBestRoute2(
+                ptr::null(),
+                index,
+                ptr::null(),
+                &address,
+                0,
+                &mut route,
+                &mut source,
+            )
+        };
+        (status == 0).then(|| {
+            (
+                route.DestinationPrefix.PrefixLength,
+                route.Metric,
+                super::NetworkPath {
+                    interface: route.InterfaceIndex,
+                    gateway: route_ip(&route.NextHop),
+                    source: route_ip(&source),
+                },
+            )
+        })
+    };
+    let no_route = || {
+        io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "no usable Windows egress",
+        )
+    };
+    let Some(tun_index) = tun.filter(|_| !peer.ip().is_loopback()) else {
+        return best_on(0).map(|(_, _, path)| path).ok_or_else(no_route);
+    };
     let mut best = None;
     for a in adapters(tun_index)? {
         let (index, metric) = if peer.is_ipv4() {
@@ -262,39 +305,36 @@ pub(super) fn protect(socket: &Socket, peer: SocketAddr, tun_index: u32) -> io::
         {
             continue;
         }
-        let mut route = MIB_IPFORWARD_ROW2::default();
-        let mut source = SOCKADDR_INET::default();
-        // Ask Windows for a viable route *on this interface*, including source
-        // selection. Otherwise the newly installed Wintun default wins.
-        if unsafe {
-            GetBestRoute2(
-                ptr::null(),
+        if let Some((prefix, route_metric, path)) = best_on(index) {
+            let rank = (
+                Reverse(prefix),
+                u64::from(route_metric) + u64::from(metric),
                 index,
-                ptr::null(),
-                &address,
-                0,
-                &mut route,
-                &mut source,
-            )
-        } != 0
-        {
-            continue;
-        }
-        let rank = (
-            Reverse(route.DestinationPrefix.PrefixLength),
-            u64::from(route.Metric) + u64::from(metric),
-            index,
-        );
-        if best.is_none_or(|current| rank < current) {
-            best = Some(rank);
+            );
+            if best.is_none_or(|(current, _)| rank < current) {
+                best = Some((rank, path));
+            }
         }
     }
-    let (_, _, index) = best.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NetworkUnreachable,
-            "no physical Windows egress",
-        )
-    })?;
+    best.map(|(_, path)| path).ok_or_else(no_route)
+}
+
+pub(super) fn protect(socket: &Socket, peer: SocketAddr, tun_index: u32) -> io::Result<()> {
+    if peer.ip().is_loopback() {
+        return Ok(());
+    }
+    protect_path(socket, peer, tun_index, udp_path(peer, Some(tun_index))?)
+}
+pub(super) fn protect_path(
+    socket: &Socket,
+    peer: SocketAddr,
+    _tun_index: u32,
+    path: super::NetworkPath,
+) -> io::Result<()> {
+    if peer.ip().is_loopback() {
+        return Ok(());
+    }
+    let index = path.interface;
     // Winsock requires network byte order for IPv4 and host byte order for IPv6.
     let (level, opt) = if peer.is_ipv4() {
         (IPPROTO_IP, IP_UNICAST_IF)
@@ -372,4 +412,123 @@ pub(super) fn physical_dns(tun_index: u32) -> io::Result<Vec<IpAddr>> {
         ));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::NetworkPath;
+
+    // Fixed TEST-NET-3 destination. Never install a default route or edit an existing route.
+    const HOST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 237);
+
+    fn gateway(var: &str) -> io::Result<Ipv4Addr> {
+        std::env::var(var)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|ip: &Ipv4Addr| {
+                *ip != HOST
+                    && !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("set {var} to an on-link IPv4 next hop"),
+                )
+            })
+    }
+
+    fn has_host_route() -> io::Result<bool> {
+        let mut table = ptr::null_mut();
+        check(unsafe { GetIpForwardTable2(AF_INET, &mut table) })?;
+        if table.is_null() {
+            return Err(io::Error::other("missing IPv4 route table"));
+        }
+        // IP Helper owns the variable-size array until FreeMibTable.
+        let found = unsafe {
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+        }
+        .iter()
+        .any(|r| {
+            r.DestinationPrefix.PrefixLength == 32
+                && route_ip(&r.DestinationPrefix.Prefix) == Some(HOST.into())
+        });
+        unsafe { FreeMibTable(table.cast()) };
+        Ok(found)
+    }
+
+    fn sample(index: u32, via: Ipv4Addr) -> io::Result<NetworkPath> {
+        if has_host_route()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "TEST-NET host route already exists",
+            ));
+        }
+        let mut owner = Routes {
+            rows: Vec::with_capacity(1),
+            _firewall: None,
+        };
+        let mut row = MIB_IPFORWARD_ROW2::default();
+        unsafe { InitializeIpForwardEntry(&mut row) };
+        row.InterfaceLuid = interface_luid(index)?;
+        row.DestinationPrefix = IP_ADDRESS_PREFIX {
+            Prefix: sockaddr(HOST.into()),
+            PrefixLength: 32,
+        };
+        row.NextHop = sockaddr(via.into());
+        row.Metric = 1;
+        row.Protocol = MIB_IPPROTO_NETMGMT;
+        row.ValidLifetime = 60;
+        row.PreferredLifetime = 60;
+        check(unsafe { CreateIpForwardEntry2(&row) })?;
+        owner.rows.push(row); // cleanup is keyed by this LUID, prefix and next hop, including on panic
+        let peer = SocketAddr::new(HOST.into(), 443);
+        let selected = udp_path(peer, Some(0))?;
+        let ordinary = udp_path(peer, None)?;
+        assert!(
+            selected == ordinary,
+            "ordinary and detected egress selected different routes"
+        );
+        assert!(
+            selected.interface == index && selected.gateway == Some(via.into()),
+            "wrong host route selected"
+        );
+        drop(owner);
+        assert!(!has_host_route()?, "temporary TEST-NET host route remains");
+        Ok(selected)
+    }
+
+    #[test]
+    #[ignore = "administrator on a dedicated Windows machine; set MVPN_ROUTE_GATEWAY_A and MVPN_ROUTE_GATEWAY_B"]
+    fn quic_route_key_changes_with_next_hop() -> io::Result<()> {
+        let a = gateway("MVPN_ROUTE_GATEWAY_A")?;
+        let b = gateway("MVPN_ROUTE_GATEWAY_B")?;
+        assert!(a != b, "two distinct next hops are required");
+        let lan = udp_path(SocketAddr::new(a.into(), 443), Some(0))?;
+        let other = udp_path(SocketAddr::new(b.into(), 443), Some(0))?;
+        assert!(
+            lan == other
+                && lan.source.is_some_and(|s| !s.is_unspecified()
+                    && s != IpAddr::V4(a)
+                    && s != IpAddr::V4(b))
+                && lan.gateway.is_none_or(|ip| ip.is_unspecified()),
+            "next hops must be directly on the same physical LAN"
+        );
+        let first = sample(lan.interface, a)?;
+        let second = sample(lan.interface, b)?;
+        assert!(
+            first.interface == second.interface
+                && first.source == second.source
+                && first.source == lan.source,
+            "source IP or physical interface changed between samples"
+        );
+        assert!(
+            first != second,
+            "next-hop change did not invalidate the QUIC route key"
+        );
+        Ok(())
+    }
 }

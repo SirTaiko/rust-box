@@ -104,6 +104,11 @@ impl Table {
         })
     }
 
+    pub fn active_port(&self, tuple: Tuple) -> Option<u16> {
+        let port = *self.by_tuple.get(&tuple)?;
+        (!matches!(self.by_port.get(&port)?.state, State::Closed(_))).then_some(port)
+    }
+
     pub fn accept(table: &Arc<Mutex<Self>>, port: u16) -> Option<Lease> {
         let mut state = table.lock().unwrap();
         state.sweep(Instant::now());

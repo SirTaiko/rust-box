@@ -42,7 +42,7 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn transport(rate: Arc<congestion::Rate>) -> Arc<quinn::TransportConfig> {
+fn transport(rate: Arc<congestion::Rate>) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(64u32.into())
@@ -53,7 +53,7 @@ fn transport(rate: Arc<congestion::Rate>) -> Arc<quinn::TransportConfig> {
         .datagram_receive_buffer_size(Some(256 * 1024))
         .datagram_send_buffer_size(256 * 1024)
         .congestion_controller_factory(rate);
-    Arc::new(transport)
+    transport
 }
 
 fn valid_password(value: &str) -> bool {

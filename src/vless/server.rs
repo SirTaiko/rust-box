@@ -91,10 +91,10 @@ pub(crate) async fn serve(
         .await
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
     let (back, mut result) = mpsc::channel::<Packet>(4);
+    let idle = crate::datagram::AssociationIdle::new();
     let up = async {
-        while let Some((_, target, data)) =
-            timeout(UDP_IDLE, read_frame(&mut r, Some((session_id, &dst)))).await??
-        {
+        while let Some((_, target, data)) = read_frame(&mut r, Some((session_id, &dst))).await? {
+            idle.record_packet();
             dst = target;
             send.send((dst.clone(), data))
                 .await
@@ -104,6 +104,7 @@ pub(crate) async fn serve(
     };
     let down = async {
         while let Some((src, data)) = result.recv().await {
+            idle.record_packet();
             let target = super::reality::target(super::Command::Udp, &src.host, src.port)?;
             let mut frame = xray_proxy::vless::encode_xudp_keep_packet(Some(&target), &data)
                 .map_err(|_| super::invalid("invalid XUDP reply"))?;
@@ -113,7 +114,7 @@ pub(crate) async fn serve(
         }
         Ok(())
     };
-    tokio::select! {r=up=>r,r=down=>r,_=dispatch(shared,&inbound.tag,peer,recv,back)=>Ok(())}
+    tokio::select! {r=up=>r,r=down=>r,_=idle.expired()=>Ok(()),_=dispatch(shared,&inbound.tag,peer,recv,back)=>Ok(())}
 }
 
 async fn read_frame<S: AsyncRead + Unpin>(

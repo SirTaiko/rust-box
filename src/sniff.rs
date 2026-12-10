@@ -268,23 +268,54 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Replay<T> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
+/// The capture accompanies the exact datagram through sniff lookahead and replay.
+pub(crate) struct IpQuote {
+    pub bytes: Vec<u8>,
+    pub can_fragment: bool,
+}
+pub(crate) type Captured = (Vec<u8>, IpQuote);
+enum UdpInput {
+    Proxy(mpsc::Receiver<Vec<u8>>),
+    Tun(mpsc::Receiver<Captured>),
+}
+impl UdpInput {
+    async fn receive(&mut self) -> Option<(Vec<u8>, Option<IpQuote>)> {
+        match self {
+            Self::Proxy(rx) => rx.recv().await.map(|p| (p, None)),
+            Self::Tun(rx) => rx.recv().await.map(|(p, q)| (p, Some(q))),
+        }
+    }
+}
+
 pub(crate) struct UdpPackets {
     prefix: VecDeque<Vec<u8>>,
-    rx: mpsc::Receiver<Vec<u8>>,
+    quotes: VecDeque<IpQuote>,
+    rx: UdpInput,
 }
 impl UdpPackets {
     pub fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
         Self {
             prefix: VecDeque::new(),
-            rx,
+            quotes: VecDeque::new(),
+            rx: UdpInput::Proxy(rx),
+        }
+    }
+    pub fn tun(rx: mpsc::Receiver<Captured>) -> Self {
+        Self {
+            prefix: VecDeque::new(),
+            quotes: VecDeque::new(),
+            rx: UdpInput::Tun(rx),
+        }
+    }
+    pub async fn recv_record(&mut self) -> Option<(Vec<u8>, Option<IpQuote>)> {
+        if let Some(p) = self.prefix.pop_front() {
+            Some((p, self.quotes.pop_front()))
+        } else {
+            self.rx.receive().await
         }
     }
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        if let Some(p) = self.prefix.pop_front() {
-            Some(p)
-        } else {
-            self.rx.recv().await
-        }
+        self.recv_record().await.map(|(p, _)| p)
     }
 }
 #[async_trait::async_trait]
@@ -312,8 +343,13 @@ impl Source for UdpPackets {
             if self.prefix.len() >= 8 || self.prefix.iter().map(Vec::len).sum::<usize>() >= MAX {
                 break;
             }
-            match timeout_at(deadline, self.rx.recv()).await {
-                Ok(Some(packet)) => self.prefix.push_back(packet),
+            match timeout_at(deadline, self.rx.receive()).await {
+                Ok(Some((packet, quote))) => {
+                    self.prefix.push_back(packet);
+                    if let Some(quote) = quote {
+                        self.quotes.push_back(quote);
+                    }
+                }
                 _ => break,
             }
         }

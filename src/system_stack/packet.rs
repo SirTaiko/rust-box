@@ -33,7 +33,7 @@ pub(super) struct Segment {
 
 // A source route or mobile home-address option can replace an address in the TCP
 // pseudoheader. Preserve ordinary option bytes, and reject those alternate endpoints.
-fn safe_v4_options(mut bytes: &[u8]) -> bool {
+pub(crate) fn safe_v4_options(mut bytes: &[u8]) -> bool {
     while let Some((&kind, rest)) = bytes.split_first() {
         match kind {
             0 => return true,
@@ -53,7 +53,7 @@ fn safe_v4_options(mut bytes: &[u8]) -> bool {
     true
 }
 
-fn safe_v6_options(mut bytes: &[u8]) -> bool {
+pub(crate) fn safe_v6_options(mut bytes: &[u8]) -> bool {
     while let Some((&kind, rest)) = bytes.split_first() {
         if kind == 0 {
             bytes = rest;

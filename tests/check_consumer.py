@@ -21,6 +21,8 @@ publish = false
 [dependencies]
 tokio = { version = "1", features = ["macros","rt"] }
 mvpn-core = { path = """ + json.dumps(str(root)) + """ }
+[patch.crates-io]
+shaped-rustls = { path = """ + json.dumps(str(root / "vendor/shaped-rustls")) + """ }
 [profile.dev]
 incremental = false
 debug = 0
@@ -38,7 +40,14 @@ async fn main() {
 """)
     # Keep dependency versions from the core graph; let Cargo replace the root package.
     shutil.copyfile(root / "Cargo.lock", directory / "Cargo.lock")
-    subprocess.run(["cargo", "metadata", "--offline", "--format-version=1"], cwd=work, env=env,
-                   stdout=subprocess.DEVNULL, check=True)
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--offline", "--format-version=1"], cwd=work, env=env,
+    ))
+    [tls] = [p for p in metadata["packages"] if p["name"] == "shaped-rustls"]
+    assert Path(tls["manifest_path"]).resolve() == root / "vendor/shaped-rustls/Cargo.toml"
+    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    [transport] = [p for p in metadata["packages"] if p["name"] == "xray-transport"]
+    assert tls["id"] in nodes[transport["id"]]["dependencies"]
+    assert "mvpn-reality-hrr" in nodes[tls["id"]]["features"]
     subprocess.run(["cargo", "run", "--release", "--offline", "--locked", "--quiet"], cwd=work, env=env, check=True)
     print("Independent path dependency: listener ready and shutdown passed")

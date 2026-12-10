@@ -49,7 +49,31 @@ def echo_stream(c):
             c.sendall(data)
 
 
-def test(native, reference, mtu=None, stack=None):
+def check_upload_only():
+    # The origin sends its first reply only after more than one idle window.
+    # Losing the forwarding association mid-upload changes its source endpoint.
+    with socket.socket(type=socket.SOCK_DGRAM) as origin, socket.socket(type=socket.SOCK_DGRAM) as app:
+        origin.bind(("127.0.0.1", 0))
+        origin.settimeout(4)
+        app.settimeout(4)
+        app.connect(("198.51.100.40", origin.getsockname()[1]))
+        start = time.monotonic()
+        first_peer = None
+        for seq in range(72):
+            time.sleep(max(0, start + seq - time.monotonic()))
+            payload = bytes([seq])
+            app.send(payload)
+            received, peer = origin.recvfrom(1024)
+            assert received == payload
+            if first_peer is None:
+                first_peer = peer
+            assert peer == first_peer, (seq, "TUN association replaced during active upload")
+        origin.sendto(b"complete", first_peer)
+        assert app.recv(128) == b"complete"
+    print("72 upload-only UDP packets retained one source endpoint through TUN")
+
+
+def test(native, reference, mtu=None, stack=None, upload_only=False):
     interfaces = {name for _, name in socket.if_nameindex()}
     if interfaces != {"lo"} or os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"):
         raise RuntimeError("requires a fresh network namespace")
@@ -144,6 +168,8 @@ def test(native, reference, mtu=None, stack=None):
                         c.sendall(data); c.shutdown(socket.SHUT_WR)
                         with c.makefile("rb") as r: assert r.read() == data
             verify()
+            if upload_only:
+                check_upload_only()
             config.setdefault("route", {"rules": []})["rules"].insert(0, {"port": 1, "action": "reject"})
             path.write_text(json.dumps(config))
             proc.send_signal(signal.SIGHUP)
@@ -163,5 +189,6 @@ if __name__ == "__main__":
     p.add_argument("sing_box", type=Path)
     p.add_argument("--mtu", type=int, help="Omit to test the sing-box default of 65535")
     p.add_argument("--stack", choices=["system","smoltcp"])
+    p.add_argument("--upload-only", action="store_true", help="Check an active one-way UDP flow for 72 seconds")
     a = p.parse_args()
-    test(a.native.resolve(), a.sing_box.resolve(), a.mtu, a.stack)
+    test(a.native.resolve(), a.sing_box.resolve(), a.mtu, a.stack, a.upload_only)

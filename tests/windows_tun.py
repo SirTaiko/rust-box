@@ -227,7 +227,7 @@ def fail_after_tun_start(native, config, directory, baseline, rules):
     wait_ready(lambda: not tun_index() and helper_rules() == rules and snapshot() == baseline, seconds=30)
 
 
-def test(native, reference, mode=None, stack=None, named=False, control=0, dual=False, deny=False, measure=False, rollback=False, samples=3):
+def test(native, reference, mode=None, stack=None, named=False, control=0, dual=False, deny=False, measure=False, rollback=False, samples=3, udp_bytes=256):
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin():
         raise RuntimeError("run in an elevated Windows process")
     if tun_index() or powershell(f"(Get-NetRoute -DestinationPrefix '{DEST}/32' -ErrorAction SilentlyContinue).InterfaceIndex"):
@@ -351,16 +351,18 @@ def test(native, reference, mode=None, stack=None, named=False, control=0, dual=
                         with socket.socket(socket.AF_INET6 if ":" in dest else socket.AF_INET, kind) as s:
                             s.settimeout(8)
                             s.connect((dest, port))
-                            message = b"win-tun-check-" + os.urandom(256)
-                            s.sendall(message)
-                            if kind == socket.SOCK_STREAM:
-                                with s.makefile("rb") as reader:
-                                    assert reader.read(len(message)) == message
-                            else:
-                                assert s.recv(65535) == message
+                            sizes = (256, udp_bytes) if kind == socket.SOCK_DGRAM and udp_bytes != 256 else (256,)
+                            for size in sizes:
+                                message = os.urandom(size)
+                                s.sendall(message)
+                                if kind == socket.SOCK_STREAM:
+                                    with s.makefile("rb") as reader:
+                                        assert reader.read(len(message)) == message
+                                else:
+                                    assert s.recv(65535) == message, (dest, size)
                 if measure:
                     curl_baseline(core.pid, work, samples)
-                print(f"Wintun ifIndex {index}, MTU 1400, TCP/UDP echo through sing-box OK", flush=True)
+                print(f"Wintun ifIndex {index}, MTU 1400, TCP and UDP echo up to {max(256, udp_bytes)} bytes through sing-box OK", flush=True)
             wait_ready(lambda: not tun_index())
             if verify_rules:
                 ids = ",".join(str(value) for value in guardians)
@@ -390,10 +392,13 @@ if __name__ == "__main__":
         shutdown.add_argument("--kill-parent", action="store_true", help="Verify crash cleanup by killing only the native parent")
         p.add_argument("--explicit-deny", action="store_true", help="Verify precedence of an administrator block for the synthetic system listener")
         p.add_argument("--startup-rollback", action="store_true", help="Fail a second listener after TUN setup and verify cleanup")
+        p.add_argument("--udp-bytes", type=int, default=256, help="UDP payload size; 8191 exercises real IP fragments at MTU 1400")
         p.add_argument("--downloads", type=int, default=3, help="Number of measured 16-MiB downloads after warmup")
         p.add_argument("--measure", action="store_true", help="Collect a short warmed curl/Get-Process diagnostic")
         p.add_argument("--dual", action="store_true", help="Exercise IPv4 and IPv6 on the same real adapter")
         a = p.parse_args()
+        if not 0 <= a.udp_bytes <= 65507:
+            p.error("--udp-bytes must be between 0 and 65507")
         if a.downloads < 1:
             p.error("--downloads must be positive")
-        test(a.native.resolve(), a.sing_box.resolve(), a.policy, a.stack, a.named, -1 if a.kill_parent else int(a.ctrl_break), a.dual, a.explicit_deny, a.measure, a.startup_rollback, a.downloads)
+        test(a.native.resolve(), a.sing_box.resolve(), a.policy, a.stack, a.named, -1 if a.kill_parent else int(a.ctrl_break), a.dual, a.explicit_deny, a.measure, a.startup_rollback, a.downloads, a.udp_bytes)

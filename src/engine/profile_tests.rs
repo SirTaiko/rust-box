@@ -197,7 +197,7 @@ async fn generated_profiles_select_dns_exit_and_mode_with_both_ip_strategies() {
                             .contains(&raw)
                     );
                     assert_eq!(
-                        resolver.reverse(raw).unwrap().as_deref(),
+                        resolver.reverse(raw).await.unwrap().as_deref(),
                         Some(vpn_name.as_str())
                     );
                     assert_eq!(

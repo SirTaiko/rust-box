@@ -1,14 +1,21 @@
+pub(crate) mod direct_mtu;
+mod fragments;
+mod icmp;
+mod ip;
 use futures_util::{SinkExt, StreamExt};
 use ipnet::IpNet;
-use netstack_smoltcp::{Runner, Stack, StackBuilder, TcpListener, UdpSocket};
+use netstack_smoltcp::{Runner, Stack, StackBuilder, TcpListener};
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc};
-use tokio::{sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{sync::mpsc, task::JoinSet};
 use tun_rs::AsyncDevice;
+
+#[cfg(test)]
+mod tests;
 
 use crate::{
     config::Inbound,
     datagram::{Packet, forward},
-    engine::{Shared, UDP_IDLE},
+    engine::Shared,
     wire::{Target, invalid},
 };
 
@@ -19,8 +26,8 @@ pub(crate) struct Prepared {
     runner: Option<Runner>,
     tcp: Option<TcpListener>,
     system: Option<crate::system_stack::System>,
-    udp: UdpSocket,
     mtu: usize,
+    addresses: Vec<IpNet>,
 }
 
 #[cfg(target_os = "linux")]
@@ -102,12 +109,12 @@ impl Prepared {
             IpNet::V4(net) if net.prefix_len() <= 30 => Some(std::net::IpAddr::V4(net.broadcast())),
             _ => None,
         });
-        let (stack, runner, udp, tcp) = StackBuilder::default()
+        let (stack, runner, _, tcp) = StackBuilder::default()
             .add_ip_filter_fn(move |source, destination| {
                 Some(*source) != broadcast && Some(*destination) != broadcast
             })
             .enable_tcp(cfg.stack != "system")
-            .enable_udp(true)
+            .enable_udp(false)
             .tcp_recv_buffer_size(65536)
             .tcp_send_buffer_size(65536)
             .mtu(mtu)
@@ -171,8 +178,8 @@ impl Prepared {
             runner,
             tcp,
             system,
-            udp: udp.unwrap(),
             mtu,
+            addresses: cfg.address.clone(),
         })
     }
     pub fn index(&self) -> io::Result<u32> {
@@ -184,47 +191,161 @@ impl Prepared {
     pub async fn run(self, owner: &Arc<Shared>, tag: &str) -> io::Result<()> {
         let (mut packets, mut out) = self.stack.split();
         let tcp = self.tcp;
-        // Wintun discards a packet and returns InvalidInput if the caller buffer is too
-        // small. Read the maximum L3 frame to count oversized input without losing the device.
-        let mut buf = vec![
-            0;
-            if cfg!(windows) && self.system.is_some() {
-                65_536
-            } else {
-                self.mtu + 1
-            }
-        ];
+        use std::{
+            hash::{BuildHasher, RandomState},
+            sync::{
+                Mutex,
+                atomic::{AtomicU32, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let id = AtomicU32::new(RandomState::new().hash_one(tag) as u32);
+        let paths = Mutex::new(icmp::UdpPaths::default());
+        let (udp_input, udp_rx) = mpsc::channel(64);
+        let (udp_output, mut udp_replies) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(32);
+        let (ptb_output, mut ptb_rx) = mpsc::channel::<(Vec<u8>, usize)>(32);
+        let mut controls = icmp::Controls::new(&self.addresses);
+        let mut assembler = fragments::Reassembly::default();
+        // Read a complete non-jumbo IP packet even when the OS supplies an
+        // oversized frame. Never base a PTB on a truncated device read.
+        let mut buf = vec![0; 65535 + 40];
         let upload = async {
+            let mut sweep = tokio::time::interval(Duration::from_secs(1));
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                let n = self.device.recv(&mut buf).await?;
+                let n = tokio::select! {
+                    n=self.device.recv(&mut buf)=>n?,
+                    Some((quote,mtu))=ptb_rx.recv()=>{
+                        if let Some(reply)=controls.error(&quote,Some(mtu),Instant::now()){self.device.send(&reply).await?;}
+                        continue;
+                    }
+                    _=sweep.tick()=>{
+                        let now=Instant::now();
+                        for quote in assembler.expire(now){
+                            if let Some(reply)=controls.error(&quote,None,now){self.device.send(&reply).await?;}
+                        }
+                        continue;
+                    }
+                };
+                if n == 0 {
+                    continue;
+                }
+                let mut packet = &mut buf[..n];
                 if let Some(system) = &self.system {
                     system.receive(n, self.mtu);
                 }
-                if n > 0 && n <= self.mtu {
-                    if let Some(system) = &self.system {
-                        match system.translate(&mut buf[..n]) {
-                            crate::system_stack::Action::Inject => {
-                                self.device.send(&buf[..n]).await?;
-                                system.sent();
-                                continue;
-                            }
-                            crate::system_stack::Action::Drop => continue,
-                            crate::system_stack::Action::Udp => {}
+                // Keep the normal TCP path allocation-free and retain its existing
+                // option/checksum validation. Other traffic needs L3 control processing.
+                let plain_tcp = n <= self.mtu
+                    && (n >= 20
+                        && packet[0] >> 4 == 4
+                        && packet[9] == 6
+                        && ip::u16be(&packet[6..8]) & 0x3fff == 0
+                        || n >= 40 && packet[0] >> 4 == 6 && packet[6] == 6);
+                let mut assembled;
+                if !plain_tcp {
+                    let Some(mut meta) = ip::Ip::parse(packet, false) else {
+                        continue;
+                    };
+                    if !ip::unicast(meta.src) || !ip::unicast(meta.dst) || self.addresses.iter().any(|a|matches!(a,IpNet::V4(net) if net.prefix_len()<=30 && (std::net::IpAddr::V4(net.broadcast())==meta.src || std::net::IpAddr::V4(net.broadcast())==meta.dst))){continue;}
+                    let now = Instant::now();
+                    if n > self.mtu && (meta.df || meta.src.is_ipv6()) {
+                        if let Some(reply) = controls.error(packet, Some(self.mtu), now) {
+                            self.device.send(&reply).await?;
                         }
+                        continue;
                     }
-                    match packets.send(buf[..n].to_vec()).await {
-                        // netstack-smoltcp reports a malformed IP frame as InvalidInput.
-                        Err(e) if e.kind() == io::ErrorKind::InvalidInput => continue,
-                        result => result?,
+                    let fragmented = meta.fragment.is_some();
+                    if fragmented {
+                        let Some(complete) = assembler.push(packet, meta, now) else {
+                            continue;
+                        };
+                        assembled = complete;
+                        packet = assembled.as_mut_slice();
+                        let Some(parsed) = ip::Ip::parse(packet, false) else {
+                            continue;
+                        };
+                        meta = parsed;
                     }
+                    if matches!(meta.protocol, 1 | 58) {
+                        if let Some(reply) =
+                            controls.incoming(packet, meta, self.system.as_ref(), &paths, now)
+                        {
+                            // Local control traffic has no remote transport session to
+                            // learn a higher IPv6 PMTU. Use its guaranteed minimum.
+                            let limit = if meta.src.is_ipv6() {
+                                self.mtu.min(1280)
+                            } else {
+                                self.mtu
+                            };
+                            transmit(&self.device, &reply, limit, &id).await?;
+                        }
+                        continue;
+                    }
+                    if meta.protocol == 17 {
+                        if !meta.udp_valid(packet) {
+                            continue;
+                        }
+                        let Some((source, destination)) = meta.ports(packet) else {
+                            continue;
+                        };
+                        if let Ok(permit) = udp_input.try_reserve() {
+                            let data = packet[meta.header + 8..].to_vec();
+                            let bytes = packet[..packet.len().min(if meta.src.is_ipv4() {
+                                548
+                            } else {
+                                1232
+                            })]
+                                .to_vec();
+                            let can_fragment = fragmented || meta.src.is_ipv4() && !meta.df;
+                            permit.send((
+                                source,
+                                destination,
+                                (
+                                    data,
+                                    crate::sniff::IpQuote {
+                                        bytes,
+                                        can_fragment,
+                                    },
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                if let Some(system) = &self.system {
+                    match system.translate(packet) {
+                        crate::system_stack::Action::Inject => {
+                            transmit(&self.device, packet, self.mtu, &id).await?;
+                            system.sent();
+                            continue;
+                        }
+                        crate::system_stack::Action::Drop => continue,
+                        crate::system_stack::Action::Udp => {}
+                    }
+                }
+                match packets.send(packet.to_vec()).await {
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => continue,
+                    result => result?,
                 }
             }
         };
         let download = async {
-            while let Some(packet) = out.next().await {
-                self.device.send(&packet?).await?;
+            loop {
+                tokio::select! {
+                    packet=out.next(),if self.system.is_none()=>{
+                        let Some(packet)=packet else{return Ok(())};
+                        transmit(&self.device,&packet?,self.mtu,&id).await?;
+                    }
+                    Some((data,source,destination))=udp_replies.recv()=>{
+                        let Some(b)=ip::udp_packet(source,destination,&data)else{continue};
+                        let Some(meta)=ip::Ip::parse(&b,false)else{continue};
+                        let identification=id.fetch_add(1,Ordering::Relaxed);
+                        let mtu=paths.lock().unwrap().sending(meta,&b,self.mtu,identification,Instant::now());
+                        send_with_id(&self.device,&b,mtu,identification).await?;
+                    }
+                }
             }
-            Ok(())
         };
         let connections = async {
             if let Some(system) = &self.system {
@@ -242,8 +363,38 @@ impl Prepared {
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {r=upload=>r,r=download=>r,r=runner=>r,r=crate::platform::redirect(self._routes.as_ref(),owner,tag)=>r,r=connections=>r,r=udp_flows(self.udp,owner,tag)=>r}
+        tokio::select! {r=upload=>r,r=download=>r,r=runner=>r,r=crate::platform::redirect(self._routes.as_ref(),owner,tag)=>r,r=connections=>r,r=udp_flows(udp_rx,udp_output,ptb_output,owner,tag)=>r}
     }
+}
+
+async fn transmit(
+    device: &AsyncDevice,
+    b: &[u8],
+    mtu: usize,
+    id: &std::sync::atomic::AtomicU32,
+) -> io::Result<()> {
+    if b.len() <= mtu {
+        device.send(b).await?;
+        return Ok(());
+    }
+    send_with_id(
+        device,
+        b,
+        mtu,
+        id.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    )
+    .await
+}
+
+async fn send_with_id(device: &AsyncDevice, b: &[u8], mtu: usize, id: u32) -> io::Result<()> {
+    if b.len() <= mtu {
+        device.send(b).await?;
+    } else if let Some(packets) = fragments::split(b, mtu, id) {
+        for p in packets {
+            device.send(&p).await?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn spawn_tcp(
@@ -283,34 +434,38 @@ pub(crate) fn spawn_tcp(
         }
     });
 }
-async fn udp_flows(udp: UdpSocket, owner: &Arc<Shared>, tag: &str) -> io::Result<()> {
-    let (mut rx, mut tx) = udp.split();
-    let mut flows: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>> = HashMap::new();
+async fn udp_flows(
+    mut rx: mpsc::Receiver<(SocketAddr, SocketAddr, crate::sniff::Captured)>,
+    back: mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
+    ptb: mpsc::Sender<(Vec<u8>, usize)>,
+    owner: &Arc<Shared>,
+    tag: &str,
+) -> io::Result<()> {
+    let mut flows: HashMap<(SocketAddr, SocketAddr), mpsc::Sender<crate::sniff::Captured>> =
+        HashMap::new();
     let mut jobs = JoinSet::new();
-    let (back, mut reply) = mpsc::channel(32);
     loop {
         tokio::select! {
             _=jobs.join_next(),if !jobs.is_empty()=>{flows.retain(|_,s|!s.is_closed());}
-            Some(response)=reply.recv()=>tx.send(response).await?,
-            packet=rx.next()=>{
-                let Some((data,source,dest))=packet else{return Ok(())};
+            packet=rx.recv()=>{
+                let Some((source,dest,data))=packet else{return Ok(())};
                 let key=(source,dest);
                 if let Some(s)=flows.get(&key).filter(|s|!s.is_closed()){let _=s.try_send(data);continue;}
                 flows.retain(|_,s|!s.is_closed());
                 if flows.len()>=256{continue;}
                 let Ok(dst)=Target::new(&dest.ip().to_string(),dest.port()) else{continue};
                 let (s,r)=mpsc::channel(4);let _=s.try_send(data);flows.insert(key,s);
-                let back=back.clone();
+                let back=back.clone();let ptb=ptb.clone();
                 let ctx=owner.clone();let tag=tag.to_owned();
                 jobs.spawn(async move{
-                    let mut packets=crate::sniff::UdpPackets::new(r);
+                    let mut packets=crate::sniff::UdpPackets::tun(r);
                     let peer=crate::process::Peer{source,destination:dest,network:"udp"};
                     let Ok(flow)=ctx.flow_with(&tag,&dst,"udp",None,Some(peer),&mut packets).await else {return};
                     let (s,mut replies)=mpsc::channel::<Packet>(4);
                     let respond=async{
-                        while let Ok(Some((_,data)))=timeout(UDP_IDLE,replies.recv()).await{let _=back.try_send((data,dest,source));}
+                        while let Some((_,data))=replies.recv().await{let _=back.try_send((data,dest,source));}
                     };
-                    tokio::select!{_=flow.cancel.cancelled()=>{},_=forward(&flow,&dst,packets,s)=>{},_=respond=>{}}
+                    tokio::select!{_=flow.cancel.cancelled()=>{},_=forward(&flow,&dst,packets,s,Some(ptb))=>{},_=respond=>{}}
                 });
             }
         }

@@ -96,6 +96,8 @@ struct Server {
     #[serde(default)]
     inet4_range: Option<Ipv4Net>,
     #[serde(default)]
+    migration: fakeip::Migration,
+    #[serde(default)]
     server_port: u16,
     #[serde(default)]
     detour: String,
@@ -170,6 +172,7 @@ impl DnsConfig {
                 server: String::new(),
                 domain_resolver: None,
                 inet4_range: None,
+                migration: Default::default(),
                 server_port: 53,
                 detour: String::new(),
                 tls: Default::default(),
@@ -293,10 +296,12 @@ impl DnsConfig {
             }
         }
     }
-    pub(crate) fn fake_identity(&self) -> Option<(Ipv4Net, &Path)> {
+    pub(crate) fn fake_identity(&self) -> Option<(Ipv4Net, &Path, &fakeip::Migration)> {
+        let server = self.servers.iter().find(|s| s.inet4_range.is_some())?;
         Some((
-            self.servers.iter().find_map(|s| s.inet4_range)?,
+            server.inet4_range?,
             self.cache_path.as_deref()?,
+            &server.migration,
         ))
     }
 
@@ -355,6 +360,7 @@ impl DnsConfig {
                         "expected aligned IPv4 prefix /8 through /30",
                     ));
                 }
+                s.migration.validate(pool, &p)?;
                 continue;
             }
             if s.kind != "local" && !crate::wire::valid_host(&s.server) {
@@ -538,7 +544,9 @@ impl Resolver {
     pub(crate) fn new(config: DnsConfig) -> io::Result<Self> {
         let fake = config
             .fake_identity()
-            .map(|(pool, path)| fakeip::FakeIp::open(path, pool).map(Arc::new))
+            .map(|(pool, path, migration)| {
+                fakeip::FakeIp::open(path, pool, migration).map(Arc::new)
+            })
             .transpose()?;
         Ok(Self {
             config,
@@ -546,9 +554,12 @@ impl Resolver {
             cache: Mutex::default(),
         })
     }
-    pub(crate) fn reverse(&self, ip: IpAddr) -> io::Result<Option<String>> {
+    pub(crate) async fn reverse(&self, ip: IpAddr) -> io::Result<Option<String>> {
+        if ip.to_canonical().is_ipv6() {
+            return Ok(None);
+        }
         match &self.fake {
-            Some(store) => store.reverse(ip),
+            Some(store) => store.on_worker(move |store| store.reverse(ip)).await,
             None => Ok(None),
         }
     }
@@ -734,9 +745,7 @@ impl Resolver {
                         .fake
                         .clone()
                         .ok_or_else(|| invalid("FakeIP cache unavailable"))?;
-                    let address = tokio::task::spawn_blocking(move || store.allocate(&name))
-                        .await
-                        .map_err(io::Error::other)??;
+                    let address = store.on_worker(move |store| store.allocate(&name)).await?;
                     reply.add_answer(Record::from_rdata(
                         q.name().clone(),
                         600,

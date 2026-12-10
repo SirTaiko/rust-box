@@ -3,7 +3,7 @@
 use netlink_packet_core::{NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
 use netlink_packet_route::{
     AddressFamily, RouteNetlinkMessage,
-    route::{RouteAttribute, RouteMessage},
+    route::{RouteAddress, RouteAttribute, RouteMessage, RouteVia},
 };
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 use std::{
@@ -13,7 +13,7 @@ use std::{
     os::fd::{AsRawFd, BorrowedFd},
 };
 
-pub(super) fn output_interface(ip: IpAddr, mark: u32) -> io::Result<u32> {
+pub(super) fn path(ip: IpAddr, mark: u32) -> io::Result<crate::platform::NetworkPath> {
     let mut route = RouteMessage::default();
     route.header.address_family = if ip.is_ipv4() {
         AddressFamily::Inet
@@ -48,17 +48,30 @@ pub(super) fn output_interface(ip: IpAddr, mark: u32) -> io::Result<u32> {
         return Err(io::Error::other("unexpected routing response"));
     }
     match reply.payload {
-        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => route
-            .attributes
-            .iter()
-            .find_map(|attr| {
-                if let RouteAttribute::Oif(i) = attr {
-                    Some(*i)
-                } else {
-                    None
+        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
+            let mut path = crate::platform::NetworkPath::default();
+            for attr in route.attributes {
+                match attr {
+                    RouteAttribute::Oif(i) => path.interface = i,
+                    RouteAttribute::Gateway(RouteAddress::Inet(ip))
+                    | RouteAttribute::Via(RouteVia::Inet(ip)) => path.gateway = Some(ip.into()),
+                    RouteAttribute::Gateway(RouteAddress::Inet6(ip))
+                    | RouteAttribute::Via(RouteVia::Inet6(ip)) => path.gateway = Some(ip.into()),
+                    RouteAttribute::PrefSource(RouteAddress::Inet(ip)) => {
+                        path.source = Some(ip.into())
+                    }
+                    RouteAttribute::PrefSource(RouteAddress::Inet6(ip)) => {
+                        path.source = Some(ip.into())
+                    }
+                    _ => {}
                 }
-            })
-            .ok_or_else(|| io::Error::other("route lacks an output interface")),
+            }
+            if path.interface == 0 {
+                Err(io::Error::other("route lacks an output interface"))
+            } else {
+                Ok(path)
+            }
+        }
         NetlinkPayload::Error(e) => Err(e.to_io()),
         _ => Err(io::Error::other("address has no route")),
     }

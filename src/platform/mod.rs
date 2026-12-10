@@ -24,6 +24,13 @@ pub(crate) struct Egress {
     #[cfg(target_os = "linux")]
     dns_link: u32,
 }
+/// OS routing inputs relevant to reusing an authenticated QUIC connection.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub(crate) struct NetworkPath {
+    interface: u32,
+    gateway: Option<IpAddr>,
+    source: Option<IpAddr>,
+}
 /// Keep the OS link attached to the nameserver all the way through UDP and TCP.
 #[derive(Clone, Copy)]
 pub(crate) struct NameServer {
@@ -61,8 +68,47 @@ impl Egress {
         }
         Ok(socket)
     }
+    pub async fn udp_paths(
+        self,
+        peers: Vec<SocketAddr>,
+    ) -> io::Result<Vec<(SocketAddr, NetworkPath)>> {
+        tokio::task::spawn_blocking(move || {
+            let mut paths = Vec::new();
+            let mut last = invalid("no reachable QUIC endpoint");
+            for peer in peers {
+                match os::udp_path(peer, self.tun) {
+                    Ok(path) => paths.push((peer, path)),
+                    Err(e) => last = e,
+                }
+            }
+            if paths.is_empty() {
+                Err(last)
+            } else {
+                Ok(paths)
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
     pub fn udp(self, peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
         let socket = self.create(peer, Type::DGRAM, Protocol::UDP)?;
+        Self::bind_udp(socket, peer)
+    }
+
+    pub fn udp_on_path(
+        self,
+        peer: SocketAddr,
+        path: NetworkPath,
+    ) -> io::Result<std::net::UdpSocket> {
+        let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_nonblocking(true)?;
+        if let Some(index) = self.tun {
+            os::protect_path(&socket, peer, index, path)?;
+        }
+        Self::bind_udp(socket, peer)
+    }
+
+    fn bind_udp(socket: Socket, peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
         let local = if peer.is_ipv4() {
             IpAddr::from(Ipv4Addr::UNSPECIFIED)
         } else {
@@ -229,6 +275,17 @@ mod os {
             io::ErrorKind::Unsupported,
             "socket protection not supported",
         ))
+    }
+    pub(super) fn protect_path(
+        s: &Socket,
+        p: SocketAddr,
+        index: u32,
+        _path: NetworkPath,
+    ) -> io::Result<()> {
+        protect(s, p, index)
+    }
+    pub(super) fn udp_path(_peer: SocketAddr, _tun: Option<u32>) -> io::Result<NetworkPath> {
+        Ok(NetworkPath::default())
     }
     pub(super) fn physical_dns(_: u32) -> io::Result<Vec<IpAddr>> {
         Err(io::Error::new(
